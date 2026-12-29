@@ -1,0 +1,15 @@
+rust-app/target/
+node_modules/
+desktop/dist/
+desktop/__pycache__/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.env
+state.json
+android-app/.gradle/
+android-app/app/build/
+android-app/build/
+android-app/local.properties
+android-app/app/src/main/cpp/whisper.cpp/
