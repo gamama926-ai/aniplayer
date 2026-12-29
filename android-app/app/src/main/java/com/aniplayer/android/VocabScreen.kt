@@ -1,5 +1,6 @@
 package com.aniplayer.android
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,6 +8,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
@@ -14,7 +17,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -109,6 +118,8 @@ fun VocabScreen(
         Modifier
             .fillMaxSize()
             .background(pal.bg)
+            .statusBarsPadding()
+            .imePadding()
             .padding(16.dp)
     ) {
         Row(
@@ -310,6 +321,8 @@ private fun ActiveMobileSession(
     onExit: () -> Unit,
 ) {
     val shape = RoundedCornerShape(4.dp)
+    val focusRequester = remember { FocusRequester() }
+    BackHandler { onExit() }
     val now = System.currentTimeMillis()
     val queue = remember(scoped, mode) {
         val base = scoped.sortedWith(compareBy<VocabWord> { it.dueAt > now }.thenBy { it.dueAt })
@@ -390,6 +403,8 @@ private fun ActiveMobileSession(
         Modifier
             .fillMaxSize()
             .background(pal.bg)
+            .statusBarsPadding()
+            .imePadding()
             .padding(16.dp)
     ) {
         Row(
@@ -541,7 +556,9 @@ private fun ActiveMobileSession(
             when (mode) {
                 MobilePracticeMode.Flashcards -> {
                     Text(w.word, color = pal.text, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                    if (w.context.isNotBlank()) Text(w.context, color = pal.muted, fontSize = 14.sp)
+                    if (w.context.isNotBlank()) {
+                        HighlightedContextText(w.context, w.word, pal)
+                    }
                     if (!revealed) {
                         Button(
                             onClick = { revealed = true; onSpeak(w.word, w.lang) },
@@ -553,23 +570,34 @@ private fun ActiveMobileSession(
                         HorizontalDivider(color = pal.border)
                         Text(w.translation.ifBlank { "Нет перевода" }, color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                         if (w.contextTranslation.isNotBlank()) Text(w.contextTranslation, color = pal.muted, fontSize = 13.sp)
+                        val goodDays = (w.level + 1).coerceAtMost(5).coerceAtLeast(1) * 2
+                        val easyDays = (w.level + 2).coerceAtMost(5).coerceAtLeast(1) * 4
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
-                                Triple(0, "Снова", pal.badRed),
-                                Triple(1, "Трудно", pal.warning),
-                                Triple(2, "Хорошо", pal.accent),
-                                Triple(3, "Легко", pal.success),
+                                Triple(0, "Снова\n10м", pal.badRed),
+                                Triple(1, "Трудно\n12ч", pal.warning),
+                                Triple(2, "Хорошо\n${goodDays}д", pal.accent),
+                                Triple(3, "Легко\n${easyDays}д", pal.success),
                             ).forEach { (q, lbl, col) ->
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(42.dp)
+                                        .height(48.dp)
                                         .clip(shape)
                                         .background(pal.surface2)
                                         .border(1.dp, col, shape)
                                         .clickable { recordReview(w, q) }
-                                ) { Text(lbl, color = col, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
+                                ) {
+                                    Text(
+                                        lbl,
+                                        color = col,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                     }
@@ -692,6 +720,14 @@ private fun ActiveMobileSession(
                 }
 
                 MobilePracticeMode.Listening, MobilePracticeMode.Typing -> {
+                    LaunchedEffect(pos, mode) {
+                        runCatching { focusRequester.requestFocus() }
+                    }
+                    fun submitTyped() {
+                        val dist = damerauDistance(typed, w.word)
+                        val ok = dist == 0 || (w.word.length >= 5 && dist <= 1)
+                        feedback = ok to w.word
+                    }
                     if (mode == MobilePracticeMode.Listening) {
                         Button(
                             onClick = { onSpeak(w.word, w.lang) },
@@ -707,15 +743,13 @@ private fun ActiveMobileSession(
                         singleLine = true,
                         enabled = feedback == null,
                         placeholder = { Text("Введите слово") },
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (feedback == null) submitTyped() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                     if (feedback == null) {
                         Button(
-                            onClick = {
-                                val dist = damerauDistance(typed, w.word)
-                                val ok = dist == 0 || (w.word.length >= 5 && dist <= 1)
-                                feedback = ok to w.word
-                            },
+                            onClick = { submitTyped() },
                             colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
                             shape = shape,
                             modifier = Modifier.fillMaxWidth(),
@@ -742,6 +776,23 @@ private fun ActiveMobileSession(
             }
         }
     }
+}
+
+@Composable
+private fun HighlightedContextText(sentence: String, word: String, pal: Palette) {
+    val idx = sentence.indexOf(word, ignoreCase = true)
+    if (idx < 0 || word.isBlank()) {
+        Text(sentence, color = pal.muted, fontSize = 14.sp)
+        return
+    }
+    val annotated = buildAnnotatedString {
+        append(sentence.substring(0, idx))
+        withStyle(SpanStyle(color = pal.accent, fontWeight = FontWeight.Bold)) {
+            append(sentence.substring(idx, (idx + word.length).coerceAtMost(sentence.length)))
+        }
+        append(sentence.substring((idx + word.length).coerceAtMost(sentence.length)))
+    }
+    Text(annotated, color = pal.muted, fontSize = 14.sp)
 }
 
 @Composable

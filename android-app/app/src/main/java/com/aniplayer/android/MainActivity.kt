@@ -3,7 +3,9 @@ package com.aniplayer.android
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +40,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         tts = TextToSpeech(this) {}
         setContent {
             AniPlayerAndroidApp(
@@ -70,7 +74,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     val pal = remember(settings.theme) { Palette.forTheme(settings.theme) }
 
-    var tab by remember { mutableIntStateOf(0) } // 0 = Главная, 1 = Библиотека, 2 = Обучение, 3 = Настройки
+    var tab by remember { mutableIntStateOf(0) }
     var state by remember { mutableStateOf(LanSyncManager.loadLocalState(context)) }
     var offlineDownloads by remember { mutableStateOf(HlsMediaHelper.loadDownloads(context)) }
     var latest by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
@@ -83,7 +87,15 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
         SettingsStore.save(context, next)
     }
 
-    fun openRelease(id: Long, ep: Int = 1, posSec: Double = 0.0, mode: String = settings.defaultMode) {
+    fun reloadHome() {
+        scope.launch {
+            loadingHome = true
+            latest = AnimeApi.fetchLatest()
+            loadingHome = false
+        }
+    }
+
+    fun openRelease(id: Long, ep: Int = 0, posSec: Double = 0.0, mode: String = settings.defaultMode) {
         scope.launch {
             val full = AnimeApi.fetchReleaseDetails(id) ?: return@launch
             val hist = state.history.find { it.anilibertyId == id }
@@ -176,7 +188,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                     state = state.copy(history = nextHist.take(200))
                     LanSyncManager.saveLocalState(context, state)
                 },
-                onSaveWordToVocab = { word, tr, ctxSent, ep, tsMs ->
+                onSaveWordToVocab = { word, tr, ctxSent, ctxTr, ep, tsMs ->
                     val now = System.currentTimeMillis()
                     val wKey = word.lowercase()
                     val existing = state.vocab.find { it.key == wKey }
@@ -185,6 +197,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             if (it.key == wKey) it.copy(
                                 translation = it.translation.ifBlank { tr },
                                 context = it.context.ifBlank { ctxSent },
+                                contextTranslation = it.contextTranslation.ifBlank { ctxTr },
                                 lastSeenAt = now,
                             ) else it
                         }
@@ -196,6 +209,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                                 lang = AnimeApi.detectLang(word),
                                 translation = tr,
                                 context = ctxSent,
+                                contextTranslation = ctxTr,
                                 animeTitle = launch.release.titleRu,
                                 animeKey = animeKey,
                                 episode = ep,
@@ -219,72 +233,59 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
         Scaffold(
             containerColor = pal.bg,
             bottomBar = {
-                NavigationBar(
-                    containerColor = pal.surface,
-                    tonalElevation = 0.dp,
-                ) {
-                    NavigationBarItem(
-                        selected = tab == 0,
-                        onClick = { tab = 0; searchOpen = false },
-                        icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text("Главная", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
+                Column {
+                    HorizontalDivider(color = pal.border, thickness = 1.dp)
+                    NavigationBar(
+                        containerColor = pal.surface,
+                        tonalElevation = 0.dp,
+                    ) {
+                        val navColors = NavigationBarItemDefaults.colors(
                             selectedIconColor = pal.accent,
                             selectedTextColor = pal.accent,
-                            unselectedIconColor = pal.muted,
-                            unselectedTextColor = pal.muted,
+                            unselectedIconColor = pal.mutedDim,
+                            unselectedTextColor = pal.mutedDim,
                             indicatorColor = pal.surface2,
-                        ),
-                    )
-                    NavigationBarItem(
-                        selected = tab == 1,
-                        onClick = { tab = 1; searchOpen = false },
-                        icon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
-                        label = { Text("Библиотека", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = pal.accent,
-                            selectedTextColor = pal.accent,
-                            unselectedIconColor = pal.muted,
-                            unselectedTextColor = pal.muted,
-                            indicatorColor = pal.surface2,
-                        ),
-                    )
-                    NavigationBarItem(
-                        selected = tab == 2,
-                        onClick = { tab = 2; searchOpen = false },
-                        icon = { Icon(Icons.Default.School, contentDescription = null) },
-                        label = { Text("Обучение", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = pal.accent,
-                            selectedTextColor = pal.accent,
-                            unselectedIconColor = pal.muted,
-                            unselectedTextColor = pal.muted,
-                            indicatorColor = pal.surface2,
-                        ),
-                    )
-                    NavigationBarItem(
-                        selected = tab == 3,
-                        onClick = { tab = 3; searchOpen = false },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text("Настройки", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = pal.accent,
-                            selectedTextColor = pal.accent,
-                            unselectedIconColor = pal.muted,
-                            unselectedTextColor = pal.muted,
-                            indicatorColor = pal.surface2,
-                        ),
-                    )
+                        )
+                        NavigationBarItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0; searchOpen = false },
+                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                            label = { Text("Главная", fontSize = 11.sp) },
+                            colors = navColors,
+                        )
+                        NavigationBarItem(
+                            selected = tab == 1,
+                            onClick = { tab = 1; searchOpen = false },
+                            icon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
+                            label = { Text("Библиотека", fontSize = 11.sp) },
+                            colors = navColors,
+                        )
+                        NavigationBarItem(
+                            selected = tab == 2,
+                            onClick = { tab = 2; searchOpen = false },
+                            icon = { Icon(Icons.Default.School, contentDescription = null) },
+                            label = { Text("Обучение", fontSize = 11.sp) },
+                            colors = navColors,
+                        )
+                        NavigationBarItem(
+                            selected = tab == 3,
+                            onClick = { tab = 3; searchOpen = false },
+                            icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                            label = { Text("Настройки", fontSize = 11.sp) },
+                            colors = navColors,
+                        )
+                    }
                 }
             }
         ) { pad ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(pad)
+                    .padding(bottom = pad.calculateBottomPadding())
                     .background(pal.bg)
             ) {
                 if (searchOpen) {
+                    BackHandler { searchOpen = false }
                     SearchOverlay(
                         pal = pal,
                         onClose = { searchOpen = false },
@@ -301,6 +302,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             releases = latest,
                             history = state.history,
                             onSearchClick = { searchOpen = true },
+                            onRetry = ::reloadHome,
                             onOpenRelease = { rel -> openRelease(rel.id) },
                             onResumeHistory = { h ->
                                 val id = h.anilibertyId ?: return@HomeMobileScreen
@@ -357,6 +359,12 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     }
 }
 
+private fun formatRemainingMin(timeSec: Double, durSec: Double): String {
+    if (durSec <= 10.0) return ""
+    val remMin = ((durSec - timeSec).coerceAtLeast(0.0) / 60.0).toInt()
+    return if (remMin > 0) "осталось $remMin мин" else "почти досмотрено"
+}
+
 @Composable
 private fun HomeMobileScreen(
     pal: Palette,
@@ -364,101 +372,159 @@ private fun HomeMobileScreen(
     releases: List<AnimeRelease>,
     history: List<HistoryItem>,
     onSearchClick: () -> Unit,
+    onRetry: () -> Unit,
     onOpenRelease: (AnimeRelease) -> Unit,
     onResumeHistory: (HistoryItem) -> Unit,
 ) {
     val shape = RoundedCornerShape(4.dp)
+    val hero = releases.firstOrNull()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(pal.bg),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Top header with Search button
-        item {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("AniPlayer", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Box(
-                    Modifier
-                        .clip(shape)
-                        .background(pal.surface)
-                        .border(1.dp, pal.border, shape)
-                        .clickable(onClick = onSearchClick)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Default.Search, contentDescription = "Поиск", tint = pal.muted, modifier = Modifier.size(16.dp))
-                        Text("Поиск", color = pal.muted, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        // Hero spotlight card
-        val hero = releases.firstOrNull()
+        // Full-bleed Cinema Hero (edge-to-edge under status bar, just like PC Cinema Hero!)
         if (hero != null) {
             item {
-                Row(
-                    Modifier
+                Box(
+                    modifier = Modifier
                         .fillMaxWidth()
-                        .clip(shape)
-                        .background(pal.surface)
-                        .border(1.dp, pal.border, shape)
+                        .height(356.dp)
                         .clickable { onOpenRelease(hero) }
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     AsyncImage(
                         model = hero.posterUrl,
                         contentDescription = hero.titleRu,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.width(104.dp).height(148.dp).clip(shape),
+                        modifier = Modifier.fillMaxSize().background(pal.surface2),
                     )
-                    Column(
-                        Modifier.weight(1f).height(148.dp),
-                        verticalArrangement = Arrangement.SpaceBetween,
+                    // Neutral dark scrim from transparent to pal.bg (no hue gradients — U17 compliant)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to Color.Black.copy(alpha = 0.45f),
+                                    0.42f to Color.Black.copy(alpha = 0.15f),
+                                    0.78f to pal.bg.copy(alpha = 0.88f),
+                                    1.0f to pal.bg,
+                                )
+                            )
+                    )
+
+                    // Floating top bar over Hero (respecting status bar insets!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "AniPlayer",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(Color.Black.copy(alpha = 0.48f))
+                                .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+                                .clickable(onClick = onSearchClick)
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = "Поиск",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text("Поиск", color = Color.White, fontSize = 13.sp)
+                            }
+                        }
+                    }
+
+                    // Bottom Hero content
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            hero.titleRu,
+                            color = pal.text,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            hero.year?.let { Text("$it", color = pal.muted, fontSize = 12.sp) }
+                            hero.type?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                            hero.episodesCount?.let { Text("$it серий", color = pal.muted, fontSize = 12.sp) }
+                        }
+                        if (hero.description.isNotBlank()) {
                             Text(
-                                hero.titleRu,
-                                color = pal.text,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
+                                hero.description,
+                                color = pal.muted,
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val meta = listOfNotNull(hero.year?.toString(), hero.type).joinToString("  ")
-                            if (meta.isNotEmpty()) {
-                                Text(meta, color = pal.muted, fontSize = 12.sp)
-                            }
-                            if (hero.description.isNotBlank()) {
-                                Text(
-                                    hero.description,
-                                    color = pal.muted,
-                                    fontSize = 12.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                         }
+                        Spacer(Modifier.height(2.dp))
                         Button(
                             onClick = { onOpenRelease(hero) },
                             colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
                             shape = shape,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
                         ) {
-                            Text("Смотреть", color = pal.accentFg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(
+                                Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = pal.accentFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Смотреть",
+                                color = pal.accentFg,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
+                    }
+                }
+            }
+        } else {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("AniPlayer", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onSearchClick) {
+                        Icon(Icons.Default.Search, contentDescription = "Поиск", tint = pal.text)
                     }
                 }
             }
         }
 
-        // Continue Watching horizontal rail (from synced or local history)
+        // Continue Watching horizontal rail (borderless cinema landscape thumbnails)
         if (history.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -467,33 +533,42 @@ private fun HomeMobileScreen(
                         color = pal.text,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         items(history.take(12), key = { it.key }) { h ->
                             val frac = if (h.duration > 10.0) (h.time / h.duration).toFloat().coerceIn(0f, 1f) else 0f
+                            val remTxt = formatRemainingMin(h.time, h.duration)
                             Column(
-                                Modifier
-                                    .width(142.dp)
-                                    .clip(shape)
-                                    .background(pal.surface)
-                                    .border(1.dp, pal.border, shape)
-                                    .clickable { onResumeHistory(h) }
+                                modifier = Modifier
+                                    .width(164.dp)
+                                    .clickable { onResumeHistory(h) },
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Box(Modifier.fillMaxWidth().height(92.dp).background(pal.surface2)) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(94.dp)
+                                        .clip(shape)
+                                        .background(pal.surface2)
+                                ) {
                                     AsyncImage(
                                         model = h.poster,
                                         contentDescription = h.title,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
                                     )
-                                    if (frac > 0.01f) {
-                                        Box(
-                                            Modifier
-                                                .align(Alignment.BottomStart)
-                                                .fillMaxWidth()
-                                                .height(3.dp)
-                                                .background(Color.Black.copy(alpha = 0.6f))
-                                        ) {
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.BottomStart)
+                                            .fillMaxWidth()
+                                            .height(3.dp)
+                                            .background(Color.Black.copy(alpha = 0.6f))
+                                    ) {
+                                        if (frac > 0.01f) {
                                             Box(
                                                 Modifier
                                                     .fillMaxWidth(frac)
@@ -503,20 +578,19 @@ private fun HomeMobileScreen(
                                         }
                                     }
                                 }
-                                Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        h.title,
-                                        color = pal.text,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        "Серия ${h.episode}",
-                                        color = pal.muted,
-                                        fontSize = 11.sp,
-                                    )
+                                Text(
+                                    h.title,
+                                    color = pal.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Серия ${h.episode}", color = pal.muted, fontSize = 11.5.sp)
+                                    if (remTxt.isNotEmpty()) {
+                                        Text(remTxt, color = pal.mutedDim, fontSize = 11.5.sp)
+                                    }
                                 }
                             }
                         }
@@ -525,48 +599,71 @@ private fun HomeMobileScreen(
             }
         }
 
-        // Latest releases 2-column grid
+        // Latest releases — clean borderless 2:3 cinema posters (no boxy borders!)
         item {
-            Text("Новинки", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Новинки",
+                color = pal.text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
         }
 
         if (loading) {
             item {
-                Text("Загрузка каталога...", color = pal.muted, fontSize = 13.sp)
+                Text(
+                    "Загрузка каталога...",
+                    color = pal.muted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+        } else if (releases.isEmpty()) {
+            item {
+                Column(
+                    Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Не удалось загрузить каталог. Проверьте интернет.", color = pal.muted, fontSize = 13.sp)
+                    OutlinedButton(onClick = onRetry, shape = shape) {
+                        Text("Повторить", color = pal.text)
+                    }
+                }
             }
         } else {
             items(releases.drop(1).chunked(2)) { pair ->
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     pair.forEach { rel ->
                         Column(
-                            Modifier
+                            modifier = Modifier
                                 .weight(1f)
-                                .clip(shape)
-                                .background(pal.surface)
-                                .border(1.dp, pal.border, shape)
-                                .clickable { onOpenRelease(rel) }
+                                .clickable { onOpenRelease(rel) },
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             AsyncImage(
                                 model = rel.posterUrl,
                                 contentDescription = rel.titleRu,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().height(210.dp).background(pal.surface2),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(2f / 3f)
+                                    .clip(shape)
+                                    .background(pal.surface2),
                             )
-                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    rel.titleRu,
-                                    color = pal.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                rel.year?.let {
-                                    Text("$it", color = pal.mutedDim, fontSize = 11.sp)
-                                }
+                            Text(
+                                rel.titleRu,
+                                color = pal.text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            rel.year?.let {
+                                Text("$it", color = pal.mutedDim, fontSize = 11.5.sp)
                             }
                         }
                     }
@@ -596,7 +693,13 @@ private fun LibraryMobileScreen(
         if (filter == null) bookmarks else bookmarks.filter { it.status == filter }
     }
 
-    Column(Modifier.fillMaxSize().background(pal.bg).padding(16.dp)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(pal.bg)
+            .statusBarsPadding()
+            .padding(16.dp)
+    ) {
         Text(
             if (bookmarks.isEmpty()) "Библиотека" else "Библиотека (${bookmarks.size})",
             color = pal.text,
@@ -621,7 +724,6 @@ private fun LibraryMobileScreen(
                     Modifier
                         .clip(shape)
                         .background(if (act) pal.accent else pal.surface2)
-                        .border(1.dp, if (act) pal.accent else pal.border, shape)
                         .clickable { filter = st }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
@@ -663,11 +765,11 @@ private fun LibraryMobileScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(d.title, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text(
-                                "Серия ${d.episode}   ${d.qualityLabel}   ${"%.1f".format(mb)} МБ",
-                                color = pal.muted,
-                                fontSize = 12.sp,
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Серия ${d.episode}", color = pal.muted, fontSize = 12.sp)
+                                Text(d.qualityLabel, color = pal.muted, fontSize = 12.sp)
+                                Text("${"%.1f".format(mb)} МБ", color = pal.mutedDim, fontSize = 12.sp)
+                            }
                         }
                         TextButton(onClick = { onDeleteDownload(d) }) {
                             Text("Удалить", color = pal.mutedDim, fontSize = 12.sp)
@@ -695,38 +797,38 @@ private fun LibraryMobileScreen(
             return
         }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             items(filtered.chunked(2)) { pair ->
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     pair.forEach { b ->
                         Column(
-                            Modifier
+                            modifier = Modifier
                                 .weight(1f)
-                                .clip(shape)
-                                .background(pal.surface)
-                                .border(1.dp, pal.border, shape)
-                                .clickable { onOpen(b) }
+                                .clickable { onOpen(b) },
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             AsyncImage(
                                 model = b.poster,
                                 contentDescription = b.title,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().height(200.dp).background(pal.surface2),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(2f / 3f)
+                                    .clip(shape)
+                                    .background(pal.surface2),
                             )
-                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    b.title,
-                                    color = pal.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(bookmarkLabel(b.status), color = pal.muted, fontSize = 11.sp)
-                            }
+                            Text(
+                                b.title,
+                                color = pal.text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(bookmarkLabel(b.status), color = pal.muted, fontSize = 11.5.sp)
                         }
                     }
                     if (pair.size == 1) {
@@ -749,7 +851,14 @@ private fun SearchOverlay(
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
 
-    Column(Modifier.fillMaxSize().background(pal.bg).padding(16.dp)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(pal.bg)
+            .statusBarsPadding()
+            .imePadding()
+            .padding(16.dp)
+    ) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -770,14 +879,13 @@ private fun SearchOverlay(
             }
         }
         Spacer(Modifier.height(12.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(results, key = { it.id }) { item ->
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clip(shape)
                         .background(pal.surface)
-                        .border(1.dp, pal.border, shape)
                         .clickable { onOpen(item) }
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -786,10 +894,10 @@ private fun SearchOverlay(
                         model = item.posterUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(54.dp, 76.dp).clip(shape),
+                        modifier = Modifier.size(54.dp, 80.dp).clip(shape).background(pal.surface2),
                     )
                     Spacer(Modifier.width(12.dp))
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(item.titleRu, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         if (item.titleEn != item.titleRu) {
                             Text(item.titleEn, color = pal.muted, fontSize = 12.sp)

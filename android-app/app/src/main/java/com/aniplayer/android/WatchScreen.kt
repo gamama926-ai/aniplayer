@@ -2,9 +2,15 @@ package com.aniplayer.android
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -52,7 +59,7 @@ fun WatchScreen(
     currentBookmarkStatus: String?,
     onSetBookmark: (String?) -> Unit,
     onSaveProgress: (episode: Int, mode: String, posSec: Double, durSec: Double) -> Unit,
-    onSaveWordToVocab: (word: String, translation: String, context: String, ep: Int, tsMs: Long) -> Unit,
+    onSaveWordToVocab: (word: String, translation: String, context: String, contextTr: String, ep: Int, tsMs: Long) -> Unit,
     onDownloadsChanged: () -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -68,8 +75,41 @@ fun WatchScreen(
     var selectedQuality by remember(currentEp) {
         mutableStateOf(currentEp?.availableQualities()?.firstOrNull()?.first)
     }
+    var epRangeIdx by remember(release.id) { mutableIntStateOf(0) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var isFullscreen by remember { mutableStateOf(false) }
+
+    // Keep screen awake while watching & toggle immersive system bars in fullscreen
+    DisposableEffect(activity) {
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    LaunchedEffect(isFullscreen, activity) {
+        val win = activity?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(win, win.decorView)
+        if (isFullscreen) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // Proper Android Back gesture: exit fullscreen first, then save progress & leave watch screen
+    BackHandler {
+        if (isFullscreen) {
+            isFullscreen = false
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            if (currentEp != null) {
+                onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
+            }
+            onBack()
+        }
+    }
 
     // Subtitles, AniZone stream, Whisper ASR & offline download states
     var subEnabled by remember { mutableStateOf(true) }
@@ -92,8 +132,19 @@ fun WatchScreen(
     var descExpanded by remember { mutableStateOf(false) }
     var tappedWord by remember { mutableStateOf<String?>(null) }
     var tappedWordTr by remember { mutableStateOf<String?>(null) }
+    var tappedSentenceTr by remember { mutableStateOf<String?>(null) }
     var tappedContext by remember { mutableStateOf("") }
-    var wordSavedNotice by remember { mutableStateOf<String?>(null) }
+    var floatingToast by remember { mutableStateOf<String?>(null) }
+    var lastTapWord by remember { mutableStateOf("") }
+    var lastTapTimeMs by remember { mutableLongStateOf(0L) }
+    var tapCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(floatingToast) {
+        if (floatingToast != null) {
+            delay(2200)
+            floatingToast = null
+        }
+    }
 
     val player = remember { ExoPlayer.Builder(context).build() }
 
@@ -146,8 +197,10 @@ fun WatchScreen(
         val url = activeUrl ?: return@LaunchedEffect
         val keepPos = if (appliedInitialSeek) {
             player.currentPosition.coerceAtLeast(0L)
-        } else {
+        } else if (currentEpNum == initialEpisode) {
             (initialPositionSec * 1000.0).toLong().coerceAtLeast(0L)
+        } else {
+            0L
         }
         appliedInitialSeek = true
 
@@ -269,12 +322,13 @@ fun WatchScreen(
             .fillMaxSize()
             .background(pal.bg)
     ) {
-        // Top bar (hidden in fullscreen)
+        // Top bar (hidden in fullscreen, padded below status bar in portrait)
         if (!isFullscreen) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(pal.surface)
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -303,45 +357,13 @@ fun WatchScreen(
                         )
                     }
                 }
-                Box {
-                    TextButton(onClick = { showBookmarkMenu = true }) {
-                        Text(
-                            bookmarkLabel(currentBookmarkStatus),
-                            color = if (currentBookmarkStatus != null) pal.accent else pal.muted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = showBookmarkMenu,
-                        onDismissRequest = { showBookmarkMenu = false },
-                        containerColor = pal.surface2,
-                    ) {
-                        listOf(
-                            "watching" to "Смотрю",
-                            "planned" to "В планах",
-                            "completed" to "Просмотрено",
-                            "favorite" to "Избранное",
-                        ).forEach { (id, lbl) ->
-                            DropdownMenuItem(
-                                text = { Text(lbl, color = if (currentBookmarkStatus == id) pal.accent else pal.text) },
-                                onClick = {
-                                    onSetBookmark(id)
-                                    showBookmarkMenu = false
-                                }
-                            )
-                        }
-                        if (currentBookmarkStatus != null) {
-                            HorizontalDivider(color = pal.border)
-                            DropdownMenuItem(
-                                text = { Text("Убрать из библиотеки", color = pal.badRed) },
-                                onClick = {
-                                    onSetBookmark(null)
-                                    showBookmarkMenu = false
-                                }
-                            )
-                        }
-                    }
+                TextButton(onClick = { showBookmarkMenu = true }) {
+                    Text(
+                        bookmarkLabel(currentBookmarkStatus),
+                        color = if (currentBookmarkStatus != null) pal.accent else pal.muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }
@@ -402,12 +424,122 @@ fun WatchScreen(
                 }
             }
 
-            // Interactive clickable subtitle overlay
+            // Compact floating toast pill inside video (e.g. after triple-tap save)
+            if (floatingToast != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .clip(shape)
+                        .background(pal.surface.copy(alpha = 0.94f))
+                        .border(1.dp, pal.success, shape)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        floatingToast!!,
+                        color = pal.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            // Floating word + full sentence translation popover INSIDE the video frame (long-press on word)
+            if (tappedWord != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            bottom = if (isFullscreen) 72.dp else 44.dp,
+                        )
+                        .widthIn(max = 370.dp)
+                        .clip(shape)
+                        .background(pal.surface.copy(alpha = 0.96f))
+                        .border(1.dp, pal.borderStrong, shape)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                tappedWord!!,
+                                color = pal.text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                tappedWordTr ?: "Перевод...",
+                                color = pal.accent,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(pal.accent)
+                                .clickable {
+                                    onSaveWordToVocab(
+                                        tappedWord!!,
+                                        tappedWordTr.orEmpty(),
+                                        tappedContext,
+                                        tappedSentenceTr.orEmpty(),
+                                        currentEp?.number ?: 1,
+                                        (currentPosSec * 1000.0).toLong(),
+                                    )
+                                    floatingToast = "Добавлено в словарь: ${tappedWord!!}"
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("В словарь", color = pal.accentFg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(pal.surface2)
+                                .clickable {
+                                    tappedWord = null
+                                    player.play()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text("✕", color = pal.muted, fontSize = 12.sp)
+                        }
+                    }
+                    val sentTr = tappedSentenceTr
+                    if (!sentTr.isNullOrBlank()) {
+                        HorizontalDivider(color = pal.border)
+                        Text(
+                            sentTr,
+                            color = pal.muted,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Interactive clickable subtitle overlay (long-press = translate word + sentence, triple-tap = save to vocab)
             if (activeSubText.isNotBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 48.dp)
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            bottom = if (isFullscreen) 24.dp else 10.dp,
+                        )
                         .then(
                             if (settings.subBgStyle == 1) {
                                 Modifier
@@ -431,15 +563,44 @@ fun WatchScreen(
                                 fontSize = settings.subFontSizeSp.sp,
                                 fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center,
-                                modifier = Modifier.clickable(enabled = clean.isNotEmpty()) {
-                                    player.pause()
-                                    tappedWord = clean
-                                    tappedWordTr = null
-                                    tappedContext = activeSubText
-                                    wordSavedNotice = null
-                                    scope.launch {
-                                        tappedWordTr = AnimeApi.translateWord(clean)
-                                    }
+                                modifier = Modifier.pointerInput(clean, activeSubText) {
+                                    if (clean.isEmpty()) return@pointerInput
+                                    detectTapGestures(
+                                        onLongPress = {
+                                            player.pause()
+                                            val sentenceNow = activeSubText
+                                            tappedWord = clean
+                                            tappedWordTr = null
+                                            tappedSentenceTr = null
+                                            tappedContext = sentenceNow
+                                            scope.launch {
+                                                tappedWordTr = AnimeApi.translateWord(clean)
+                                                tappedSentenceTr = AnimeApi.translateWord(sentenceNow)
+                                            }
+                                        },
+                                        onTap = {
+                                            val nowMs = System.currentTimeMillis()
+                                            if (lastTapWord == clean && (nowMs - lastTapTimeMs) <= 550L) {
+                                                tapCount += 1
+                                            } else {
+                                                lastTapWord = clean
+                                                tapCount = 1
+                                            }
+                                            lastTapTimeMs = nowMs
+                                            if (tapCount >= 3) {
+                                                tapCount = 0
+                                                val sentenceNow = activeSubText
+                                                val epNow = currentEp?.number ?: 1
+                                                val tsNow = (currentPosSec * 1000.0).toLong()
+                                                floatingToast = "Добавлено в словарь: $clean"
+                                                scope.launch {
+                                                    val wTr = AnimeApi.translateWord(clean)
+                                                    val sTr = AnimeApi.translateWord(sentenceNow)
+                                                    onSaveWordToVocab(clean, wTr, sentenceNow, sTr, epNow, tsNow)
+                                                }
+                                            }
+                                        },
+                                    )
                                 }
                             )
                         }
@@ -455,72 +616,18 @@ fun WatchScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                // Tapped subtitle word translation card
-                if (tappedWord != null) {
-                    item {
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(shape)
-                                .background(pal.surface)
-                                .border(1.dp, pal.accent, shape)
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(tappedWord!!, color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                                TextButton(onClick = { tappedWord = null; player.play() }) {
-                                    Text("Закрыть", color = pal.muted, fontSize = 12.sp)
-                                }
-                            }
-                            Text(
-                                tappedWordTr ?: "Перевод...",
-                                color = pal.muted,
-                                fontSize = 14.sp,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        onSaveWordToVocab(
-                                            tappedWord!!,
-                                            tappedWordTr.orEmpty(),
-                                            tappedContext,
-                                            currentEp?.number ?: 1,
-                                            (currentPosSec * 1000.0).toLong(),
-                                        )
-                                        wordSavedNotice = "Добавлено в словарь"
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
-                                    shape = shape,
-                                ) {
-                                    Text("В словарь", color = pal.accentFg, fontSize = 13.sp)
-                                }
-                                if (wordSavedNotice != null) {
-                                    Text(
-                                        wordSavedNotice!!,
-                                        color = pal.success,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.align(Alignment.CenterVertically),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // Player controls bar: Audio mode, Quality, Speed, Subtitles
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // Audio mode segmented row
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // Unified segmented audio track (RU | ENG | Оригинал)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             listOf(
                                 "ru_dub" to "RU Дубляж",
@@ -529,17 +636,18 @@ fun WatchScreen(
                             ).forEach { (id, lbl) ->
                                 val active = audioMode == id
                                 Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
+                                        .weight(1f)
                                         .clip(shape)
-                                        .background(if (active) pal.accent else pal.surface2)
-                                        .border(1.dp, if (active) pal.accent else pal.border, shape)
+                                        .background(if (active) pal.accent else pal.surface)
                                         .clickable { audioMode = id }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                        .padding(vertical = 8.dp)
                                 ) {
                                     Text(
                                         lbl,
-                                        color = if (active) pal.accentFg else pal.text,
-                                        fontSize = 13.sp,
+                                        color = if (active) pal.accentFg else pal.muted,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
                                 }
@@ -641,15 +749,20 @@ fun WatchScreen(
                     }
                 }
 
-                // Episodes grid
+                // Episodes grid (with 50-episode range tabs for long-running anime)
                 item {
+                    val epChunks = remember(release.episodes) { release.episodes.chunked(50) }
+                    val safeChunkIdx = epRangeIdx.coerceIn(0, (epChunks.size - 1).coerceAtLeast(0))
+                    val visibleEps = epChunks.getOrNull(safeChunkIdx).orEmpty()
+
                     Column(
                         Modifier
                             .fillMaxWidth()
                             .clip(shape)
                             .background(pal.surface)
                             .border(1.dp, pal.border, shape)
-                            .padding(12.dp)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
                             "Серии (${release.episodes.size})",
@@ -657,12 +770,37 @@ fun WatchScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        Spacer(Modifier.height(10.dp))
+                        if (epChunks.size > 1) {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                epChunks.forEachIndexed { idx, chunk ->
+                                    val first = chunk.first().number
+                                    val last = chunk.last().number
+                                    val act = idx == safeChunkIdx
+                                    Box(
+                                        Modifier
+                                            .clip(shape)
+                                            .background(if (act) pal.accent else pal.surface2)
+                                            .clickable { epRangeIdx = idx }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            "$first-$last",
+                                            color = if (act) pal.accentFg else pal.muted,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            release.episodes.forEach { ep ->
+                            visibleEps.forEach { ep ->
                                 val active = ep.number == currentEp?.number
                                 Box(
                                     contentAlignment = Alignment.Center,
@@ -755,6 +893,65 @@ fun WatchScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Bookmark status bottom sheet
+    if (showBookmarkMenu) {
+        ModalBottomSheet(
+            onDismissRequest = { showBookmarkMenu = false },
+            containerColor = pal.surface,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Статус в библиотеке", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                listOf(
+                    "watching" to "Смотрю",
+                    "planned" to "В планах",
+                    "completed" to "Просмотрено",
+                    "favorite" to "Избранное",
+                ).forEach { (id, lbl) ->
+                    val active = currentBookmarkStatus == id
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(if (active) pal.accent else pal.surface2)
+                            .clickable {
+                                onSetBookmark(id)
+                                showBookmarkMenu = false
+                                floatingToast = "Библиотека: $lbl"
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(lbl, color = if (active) pal.accentFg else pal.text, fontWeight = FontWeight.Medium)
+                        if (active) {
+                            Text("Выбрано", color = pal.accentFg, fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (currentBookmarkStatus != null) {
+                    HorizontalDivider(color = pal.border)
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(pal.surface2)
+                            .clickable {
+                                onSetBookmark(null)
+                                showBookmarkMenu = false
+                                floatingToast = "Убрано из библиотеки"
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Text("Убрать из библиотеки", color = pal.badRed, fontWeight = FontWeight.Medium)
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
             }
         }
     }

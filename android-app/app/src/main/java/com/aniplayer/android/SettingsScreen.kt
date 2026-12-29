@@ -51,6 +51,8 @@ fun SettingsScreen(
         Modifier
             .fillMaxSize()
             .background(pal.bg)
+            .statusBarsPadding()
+            .imePadding()
             .padding(16.dp)
     ) {
         Text("Настройки", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
