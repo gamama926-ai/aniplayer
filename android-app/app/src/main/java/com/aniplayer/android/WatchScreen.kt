@@ -29,8 +29,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.ui.PlayerView
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -44,10 +48,12 @@ fun WatchScreen(
     initialEpisode: Int,
     initialPositionSec: Double,
     initialMode: String,
+    offlineFilePath: String? = null,
     currentBookmarkStatus: String?,
     onSetBookmark: (String?) -> Unit,
     onSaveProgress: (episode: Int, mode: String, posSec: Double, durSec: Double) -> Unit,
     onSaveWordToVocab: (word: String, translation: String, context: String, ep: Int, tsMs: Long) -> Unit,
+    onDownloadsChanged: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -65,10 +71,19 @@ fun WatchScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var isFullscreen by remember { mutableStateOf(false) }
 
-    // Subtitles & interactive word popup
+    // Subtitles, AniZone stream, Whisper ASR & offline download states
     var subEnabled by remember { mutableStateOf(true) }
+    var subTracks by remember { mutableStateOf<List<SubTrack>>(emptyList()) }
+    var selectedSubIdx by remember { mutableIntStateOf(-1) }
     var subCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var activeSubText by remember { mutableStateOf("") }
+    var anizoneSlug by remember(release.id) { mutableStateOf<String?>(null) }
+    var anizoneStream by remember { mutableStateOf<AniZoneStream?>(null) }
+    var streamNotice by remember { mutableStateOf<String?>(null) }
+    var asrRunning by remember { mutableStateOf(false) }
+    var asrStatus by remember { mutableStateOf<String?>(null) }
+    var dlProgress by remember { mutableStateOf<Float?>(null) }
+    var dlStatus by remember { mutableStateOf<String?>(null) }
     var currentPosSec by remember { mutableDoubleStateOf(initialPositionSec) }
     var durationSec by remember { mutableDoubleStateOf(0.0) }
     var showSubSheet by remember { mutableStateOf(false) }
@@ -82,19 +97,78 @@ fun WatchScreen(
 
     val player = remember { ExoPlayer.Builder(context).build() }
 
-    // Load HLS stream when episode or quality changes
-    val streamUrl = currentEp?.urlForQuality(selectedQuality)
+    // Resolve AniZone stream + subtitles when ENG Dub or Original is selected
+    LaunchedEffect(release.id, currentEpNum, audioMode, offlineFilePath) {
+        if (offlineFilePath != null) return@LaunchedEffect
+        if (audioMode == "ru_dub") {
+            anizoneStream = null
+            subTracks = emptyList()
+            selectedSubIdx = -1
+            streamNotice = null
+            return@LaunchedEffect
+        }
+        streamNotice = "Поиск потока AniZone..."
+        val slug = anizoneSlug ?: AniZoneApi.findSlug(release.titleEn, release.titleRu).also { anizoneSlug = it }
+        if (slug == null) {
+            anizoneStream = null
+            streamNotice = "Аниме не найдено на AniZone"
+            return@LaunchedEffect
+        }
+        AniZoneApi.getStream(slug, currentEpNum).onSuccess { st ->
+            anizoneStream = st
+            subTracks = st.subtitles
+            streamNotice = null
+            val defIdx = st.subtitles.indexOfFirst {
+                it.lang.startsWith("en", true) || it.label.contains("eng", true)
+            }.takeIf { it >= 0 } ?: if (st.subtitles.isNotEmpty()) 0 else -1
+            selectedSubIdx = defIdx
+            if (defIdx >= 0) {
+                st.subtitles[defIdx].url?.let { u ->
+                    subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer)
+                }
+            }
+        }.onFailure { err ->
+            anizoneStream = null
+            streamNotice = err.message
+        }
+    }
+
+    // Active playback URL (offline file, AniZone HLS, or AniLibria HLS)
+    val activeUrl: String? = when {
+        offlineFilePath != null -> offlineFilePath
+        audioMode != "ru_dub" -> anizoneStream?.masterUrl
+        else -> currentEp?.urlForQuality(selectedQuality)
+    }
+    val activeReferer: String? = if (offlineFilePath == null && audioMode != "ru_dub") anizoneStream?.referer else null
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
 
-    LaunchedEffect(streamUrl) {
-        val url = streamUrl ?: return@LaunchedEffect
+    LaunchedEffect(activeUrl, activeReferer, audioMode) {
+        val url = activeUrl ?: return@LaunchedEffect
         val keepPos = if (appliedInitialSeek) {
             player.currentPosition.coerceAtLeast(0L)
         } else {
             (initialPositionSec * 1000.0).toLong().coerceAtLeast(0L)
         }
         appliedInitialSeek = true
-        player.setMediaItem(MediaItem.fromUri(url))
+
+        if (activeReferer != null) {
+            val factory = DefaultHttpDataSource.Factory()
+                .setDefaultRequestProperties(mapOf("Referer" to activeReferer))
+            val mediaSource = HlsMediaSource.Factory(factory)
+                .createMediaSource(MediaItem.fromUri(url))
+            player.setMediaSource(mediaSource)
+            val prefLang = if (audioMode == "eng_dub") "en" else "ja"
+            player.trackSelectionParameters = TrackSelectionParameters.Builder(context)
+                .setPreferredAudioLanguage(prefLang)
+                .build()
+        } else {
+            val item = if (offlineFilePath != null) {
+                MediaItem.fromUri(android.net.Uri.fromFile(File(url)))
+            } else {
+                MediaItem.fromUri(url)
+            }
+            player.setMediaItem(item)
+        }
         player.prepare()
         if (keepPos > 1000L) {
             player.seekTo(keepPos)
@@ -512,7 +586,58 @@ fun WatchScreen(
                                     onClick = { currentEpNum += 1 },
                                 )
                             }
+                            if (offlineFilePath == null && activeUrl != null) {
+                                ActionChip(
+                                    pal = pal,
+                                    label = dlProgress?.let { "Загрузка ${(it * 100).toInt()}%" } ?: "Скачать серию",
+                                    onClick = {
+                                        if (dlProgress != null) return@ActionChip
+                                        val urlToDl = activeUrl
+                                        val refToDl = activeReferer
+                                        val epNum = currentEp?.number ?: currentEpNum
+                                        val qLbl = selectedQuality?.let { "${it}p" } ?: "Авто"
+                                        dlProgress = 0.01f
+                                        dlStatus = null
+                                        scope.launch {
+                                            val id = "${release.id}_${audioMode}_ep${epNum}_${System.currentTimeMillis()}"
+                                            val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
+                                            val res = HlsMediaHelper.downloadHlsToTs(
+                                                hlsUrl = urlToDl,
+                                                referer = refToDl,
+                                                destFile = dest,
+                                                onProgress = { p -> dlProgress = p },
+                                            )
+                                            dlProgress = null
+                                            res.onSuccess { f ->
+                                                val list = HlsMediaHelper.loadDownloads(context).toMutableList()
+                                                list.add(
+                                                    0,
+                                                    OfflineDownloadItem(
+                                                        id = id,
+                                                        releaseId = release.id,
+                                                        title = release.titleRu,
+                                                        poster = release.posterUrl,
+                                                        episode = epNum,
+                                                        mode = audioMode,
+                                                        qualityLabel = qLbl,
+                                                        filePath = f.absolutePath,
+                                                        sizeBytes = f.length(),
+                                                        createdAt = System.currentTimeMillis(),
+                                                    )
+                                                )
+                                                HlsMediaHelper.saveDownloads(context, list)
+                                                onDownloadsChanged()
+                                                dlStatus = "Серия $epNum сохранена офлайн"
+                                            }.onFailure { err ->
+                                                dlStatus = "Ошибка загрузки: ${err.message}"
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
+                        streamNotice?.let { Text(it, color = pal.warning, fontSize = 12.sp) }
+                        dlStatus?.let { Text(it, color = pal.success, fontSize = 12.sp) }
                     }
                 }
 
@@ -747,15 +872,80 @@ fun WatchScreen(
                 }
 
                 val activeModel = WhisperModelManager.activeDownloadedModel(context)
-                Text(
-                    if (activeModel != null) {
-                        "Локальная модель Whisper: ${activeModel.name}"
-                    } else {
-                        "Модель Whisper не скачана (выберите в Настройках)"
-                    },
-                    color = pal.mutedDim,
-                    fontSize = 12.sp,
-                )
+                if (subTracks.isNotEmpty()) {
+                    HorizontalDivider(color = pal.border)
+                    Text("Дорожки субтитров", color = pal.muted, fontSize = 13.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        subTracks.forEachIndexed { idx, track ->
+                            val act = selectedSubIdx == idx
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(if (act) pal.accent else pal.surface2)
+                                    .clickable {
+                                        selectedSubIdx = idx
+                                        track.url?.let { u ->
+                                            scope.launch {
+                                                subCues = AniZoneApi.fetchSubtitlesWithReferer(u, activeReferer ?: AniZoneApi.REFERER)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(track.label, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = pal.border)
+                if (activeModel != null && activeUrl != null) {
+                    Button(
+                        onClick = {
+                            if (asrRunning) return@Button
+                            asrRunning = true
+                            asrStatus = "Запуск Whisper (${activeModel.name})..."
+                            scope.launch {
+                                val res = if (offlineFilePath != null) {
+                                    WhisperModelManager.transcribeLocalFile(context, offlineFilePath) { st ->
+                                        asrStatus = st
+                                    }.map { AnimeApi.parseSrtOrVtt(it) }
+                                } else {
+                                    HlsMediaHelper.transcribeHlsEpisode(context, activeUrl, activeReferer) { st ->
+                                        asrStatus = st
+                                    }
+                                }
+                                asrRunning = false
+                                res.onSuccess { cues ->
+                                    subCues = cues
+                                    subEnabled = true
+                                    asrStatus = "Готово: ${cues.size} реплик"
+                                }.onFailure { err ->
+                                    asrStatus = "Ошибка: ${err.message}"
+                                }
+                            }
+                        },
+                        enabled = !asrRunning,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                        shape = shape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (asrRunning) "Распознавание..." else "Распознать речь (${activeModel.name})",
+                            color = pal.accentFg,
+                        )
+                    }
+                    asrStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                } else {
+                    Text(
+                        "Модель Whisper не скачана (выберите в Настройках)",
+                        color = pal.mutedDim,
+                        fontSize = 12.sp,
+                    )
+                }
                 Spacer(Modifier.height(16.dp))
             }
         }

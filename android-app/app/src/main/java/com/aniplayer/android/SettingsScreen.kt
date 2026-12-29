@@ -432,6 +432,68 @@ fun SettingsScreen(
                             ) { Text("Подключить вручную", color = pal.text) }
                         }
                     }
+
+                    // AniList & Shikimori Integrations
+                    item {
+                        var alStatus by remember { mutableStateOf<String?>(null) }
+                        var shStatus by remember { mutableStateOf<String?>(null) }
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("AniList и Shikimori", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            OutlinedTextField(
+                                value = settings.anilistToken,
+                                onValueChange = { onUpdateSettings(settings.copy(anilistToken = it)) },
+                                placeholder = { Text("AniList Bearer Token") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            alStatus = IntegrationsApi.verifyAniList(settings.anilistToken)
+                                                .fold({ "Подключено: $it" }, { "Ошибка: ${it.message}" })
+                                        }
+                                    },
+                                    shape = shape,
+                                ) { Text("Проверить AniList", color = pal.text, fontSize = 12.sp) }
+                                alStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                            }
+                            HorizontalDivider(color = pal.border)
+                            OutlinedTextField(
+                                value = settings.shikimoriToken,
+                                onValueChange = { onUpdateSettings(settings.copy(shikimoriToken = it)) },
+                                placeholder = { Text("Shikimori Bearer Token") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            shStatus = IntegrationsApi.verifyShikimori(settings.shikimoriToken)
+                                                .fold({ "Подключено: $it" }, { "Ошибка: ${it.message}" })
+                                        }
+                                    },
+                                    shape = shape,
+                                ) { Text("Проверить Shikimori", color = pal.text, fontSize = 12.sp) }
+                                shStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                            }
+                        }
+                    }
                 }
             }
         }

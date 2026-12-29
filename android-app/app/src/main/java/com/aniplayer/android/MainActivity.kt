@@ -59,6 +59,7 @@ private data class WatchLaunch(
     val episode: Int,
     val positionSec: Double,
     val mode: String,
+    val offlineFilePath: String? = null,
 )
 
 @Composable
@@ -71,6 +72,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
 
     var tab by remember { mutableIntStateOf(0) } // 0 = Главная, 1 = Библиотека, 2 = Обучение, 3 = Настройки
     var state by remember { mutableStateOf(LanSyncManager.loadLocalState(context)) }
+    var offlineDownloads by remember { mutableStateOf(HlsMediaHelper.loadDownloads(context)) }
     var latest by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
     var loadingHome by remember { mutableStateOf(true) }
     var watchLaunch by remember { mutableStateOf<WatchLaunch?>(null) }
@@ -129,6 +131,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                 initialEpisode = launch.episode,
                 initialPositionSec = launch.positionSec,
                 initialMode = launch.mode,
+                offlineFilePath = launch.offlineFilePath,
                 currentBookmarkStatus = curBm,
                 onSetBookmark = { newStatus ->
                     val now = System.currentTimeMillis()
@@ -204,6 +207,9 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                     }
                     state = state.copy(vocab = nextVocab)
                     LanSyncManager.saveLocalState(context, state)
+                },
+                onDownloadsChanged = {
+                    offlineDownloads = HlsMediaHelper.loadDownloads(context)
                 },
                 onBack = { watchLaunch = null },
             )
@@ -304,17 +310,33 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         1 -> LibraryMobileScreen(
                             pal = pal,
                             bookmarks = state.bookmarks,
+                            downloads = offlineDownloads,
                             onOpen = { b ->
                                 val id = b.anilibertyId ?: return@LibraryMobileScreen
                                 openRelease(id)
+                            },
+                            onOpenDownload = { d ->
+                                val rel = AnimeRelease(
+                                    id = d.releaseId,
+                                    titleRu = d.title,
+                                    titleEn = d.title,
+                                    posterUrl = d.poster,
+                                    year = null,
+                                    episodes = listOf(EpisodeStream(d.episode, null, null, null, null)),
+                                )
+                                watchLaunch = WatchLaunch(rel, d.episode, 0.0, d.mode, d.filePath)
+                            },
+                            onDeleteDownload = { d ->
+                                offlineDownloads = HlsMediaHelper.deleteDownload(context, d)
                             },
                         )
                         2 -> VocabScreen(
                             pal = pal,
                             vocab = state.vocab,
+                            vocabActivity = state.vocabActivity,
                             onSpeak = onSpeak,
-                            onUpdateVocab = { next ->
-                                state = state.copy(vocab = next)
+                            onUpdateVocab = { next, nextAct ->
+                                state = state.copy(vocab = next, vocabActivity = nextAct)
                                 LanSyncManager.saveLocalState(context, state)
                             },
                         )
@@ -561,11 +583,15 @@ private fun HomeMobileScreen(
 private fun LibraryMobileScreen(
     pal: Palette,
     bookmarks: List<BookmarkItem>,
+    downloads: List<OfflineDownloadItem>,
     onOpen: (BookmarkItem) -> Unit,
+    onOpenDownload: (OfflineDownloadItem) -> Unit,
+    onDeleteDownload: (OfflineDownloadItem) -> Unit,
 ) {
     val shape = RoundedCornerShape(4.dp)
     var filter by remember { mutableStateOf<String?>(null) }
 
+    val showDownloads = filter == "__downloads__"
     val filtered = remember(bookmarks, filter) {
         if (filter == null) bookmarks else bookmarks.filter { it.status == filter }
     }
@@ -588,6 +614,7 @@ private fun LibraryMobileScreen(
                 "planned" to "В планах",
                 "completed" to "Просмотрено",
                 "favorite" to "Избранное",
+                "__downloads__" to "Загрузки (${downloads.size})",
             ).forEach { (st, lbl) ->
                 val act = filter == st
                 Box(
@@ -603,6 +630,53 @@ private fun LibraryMobileScreen(
             }
         }
         Spacer(Modifier.height(16.dp))
+
+        if (showDownloads) {
+            if (downloads.isEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(pal.surface)
+                        .padding(24.dp)
+                ) {
+                    Text(
+                        "Офлайн-загрузок пока нет. Откройте любую серию и нажмите «Скачать серию».",
+                        color = pal.muted,
+                        fontSize = 14.sp,
+                    )
+                }
+                return
+            }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(downloads, key = { it.id }) { d ->
+                    val mb = d.sizeBytes / (1024.0 * 1024.0)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(pal.surface)
+                            .border(1.dp, pal.border, shape)
+                            .clickable { onOpenDownload(d) }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(d.title, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                "Серия ${d.episode}   ${d.qualityLabel}   ${"%.1f".format(mb)} МБ",
+                                color = pal.muted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        TextButton(onClick = { onDeleteDownload(d) }) {
+                            Text("Удалить", color = pal.mutedDim, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            return
+        }
 
         if (filtered.isEmpty()) {
             Box(

@@ -138,6 +138,8 @@ data class MobileSettings(
     val subFontSizeSp: Float = 18f,
     val subBgStyle: Int = 1, // 0 = none, 1 = dark box, 2 = outline/shadow
     val subOffsetMs: Long = 0L,
+    val anilistToken: String = "",
+    val shikimoriToken: String = "",
 )
 
 object SettingsStore {
@@ -153,6 +155,8 @@ object SettingsStore {
             subFontSizeSp = p.getFloat("sub_font_size", 18f).coerceIn(14f, 30f),
             subBgStyle = p.getInt("sub_bg_style", 1),
             subOffsetMs = p.getLong("sub_offset_ms", 0L),
+            anilistToken = p.getString("anilist_token", "") ?: "",
+            shikimoriToken = p.getString("shikimori_token", "") ?: "",
         )
     }
 
@@ -165,6 +169,8 @@ object SettingsStore {
             .putFloat("sub_font_size", s.subFontSizeSp)
             .putInt("sub_bg_style", s.subBgStyle)
             .putLong("sub_offset_ms", s.subOffsetMs)
+            .putString("anilist_token", s.anilistToken)
+            .putString("shikimori_token", s.shikimoriToken)
             .apply()
     }
 }
