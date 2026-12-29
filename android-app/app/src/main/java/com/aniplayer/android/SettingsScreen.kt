@@ -35,6 +35,7 @@ fun SettingsScreen(
 
     // Whisper states (backed by process-wide Foreground Service StateFlow — never lost on tab switch or minimize!)
     val dlState by WhisperModelManager.downloadState.collectAsState()
+    LaunchedEffect(Unit) { WhisperModelManager.refreshDownloadedIds(context) }
     var activeModelId by remember(dlState.version) {
         mutableStateOf(WhisperModelManager.getActiveModelId(context))
     }
@@ -243,12 +244,16 @@ fun SettingsScreen(
                         val shownMsg = dlState.statusText ?: localWhisperMsg
                         if (shownMsg != null) {
                             Spacer(Modifier.height(6.dp))
-                            Text(shownMsg, color = pal.success, fontSize = 12.sp)
+                            Text(
+                                shownMsg,
+                                color = if (dlState.isError) pal.badRed else pal.success,
+                                fontSize = 12.sp,
+                            )
                         }
                     }
 
                     items(WhisperModelManager.MODELS, key = { "${it.id}_${dlState.version}" }) { spec ->
-                        val downloaded = WhisperModelManager.isDownloaded(context, spec)
+                        val downloaded = (spec.id in dlState.downloadedIds) || WhisperModelManager.isDownloaded(context, spec)
                         val isActive = downloaded && activeModelId == spec.id
                         val isDownloading = dlState.downloadingId == spec.id
 

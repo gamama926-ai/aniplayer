@@ -18,6 +18,8 @@ data class ModelDownloadUiState(
     val downloadingId: String? = null,
     val progress: Float = 0f,
     val statusText: String? = null,
+    val isError: Boolean = false,
+    val downloadedIds: Set<String> = emptySet(),
     val version: Int = 0,
 )
 
@@ -79,10 +81,20 @@ object WhisperModelManager {
     )
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
+
+    fun refreshDownloadedIds(context: Context): Set<String> {
+        val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
+        if (_downloadState.value.downloadedIds != ids) {
+            _downloadState.value = _downloadState.value.copy(downloadedIds = ids)
+        }
+        return ids
+    }
 
     fun modelsDir(context: Context): File =
         File(context.filesDir, "whisper_models").apply { mkdirs() }
@@ -150,8 +162,11 @@ object WhisperModelManager {
         val tmp = File(modelsDir(context), "${spec.fileName}.part")
         tmp.delete()
         val ok = f.delete()
+        val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
         _downloadState.value = _downloadState.value.copy(
             statusText = "Удалена ${spec.name}",
+            isError = false,
+            downloadedIds = ids,
             version = _downloadState.value.version + 1,
         )
         return ok
@@ -169,58 +184,102 @@ object WhisperModelManager {
         runCatching {
             val dest = modelFile(context, spec)
             val tmp = File(modelsDir(context), "${spec.fileName}.part")
-            val existingBytes = if (tmp.exists()) tmp.length() else 0L
+            val minValidBytes = 10L * 1024L * 1024L
 
-            val reqBuilder = Request.Builder().url(spec.url)
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
-            http.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) error("HTTP ${resp.code}")
-                val isResume = resp.code == 206 && existingBytes > 0L
-                val body = resp.body ?: error("Empty body")
-                val contentLen = body.contentLength()
-                val total = if (contentLen > 0L) {
-                    if (isResume) existingBytes + contentLen else contentLen
-                } else {
-                    spec.sizeMb.toLong() * 1024L * 1024L
-                }
-                var readTotal = if (isResume) existingBytes else 0L
-                val buf = ByteArray(64 * 1024)
-                body.byteStream().use { input ->
-                    FileOutputStream(tmp, isResume).use { out ->
-                        while (coroutineContext.isActive) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            readTotal += n
-                            val pct = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
-                            _downloadState.value = _downloadState.value.copy(
-                                downloadingId = spec.id,
-                                progress = pct,
-                            )
-                            onProgress(pct)
-                        }
+            var attempt = 0
+            var finished = false
+            var lastErr: Exception? = null
+
+            while (attempt < 3 && !finished && coroutineContext.isActive) {
+                attempt++
+                try {
+                    val existingBytes = if (tmp.exists()) tmp.length() else 0L
+                    val reqBuilder = Request.Builder()
+                        .url(spec.url)
+                        .header("User-Agent", "AniPlayerAndroid/1.0")
+                    if (existingBytes > 0L) {
+                        reqBuilder.header("Range", "bytes=$existingBytes-")
                     }
+                    http.newCall(reqBuilder.build()).execute().use { resp ->
+                        // HTTP 416 means .part already has the full file on disk!
+                        if (resp.code == 416 && existingBytes >= minValidBytes) {
+                            finished = true
+                            return@use
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            error("HTTP ${resp.code}")
+                        }
+                        val isResume = resp.code == 206 && existingBytes > 0L
+                        val body = resp.body ?: error("Пустой ответ сервера")
+                        val contentLen = body.contentLength()
+                        val total = if (contentLen > 0L) {
+                            if (isResume) existingBytes + contentLen else contentLen
+                        } else {
+                            spec.sizeMb.toLong() * 1024L * 1024L
+                        }
+                        var readTotal = if (isResume) existingBytes else 0L
+                        val buf = ByteArray(64 * 1024)
+                        body.byteStream().use { input ->
+                            FileOutputStream(tmp, isResume).use { out ->
+                                while (coroutineContext.isActive) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    readTotal += n
+                                    val pct = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                                    _downloadState.value = _downloadState.value.copy(
+                                        downloadingId = spec.id,
+                                        progress = pct,
+                                        isError = false,
+                                    )
+                                    onProgress(pct)
+                                }
+                                out.flush()
+                            }
+                        }
+                        if (!coroutineContext.isActive) error("Загрузка отменена")
+                        if (contentLen > 0L && readTotal < total) {
+                            error("Обрыв соединения (${readTotal / (1024 * 1024)}/${total / (1024 * 1024)} МБ)")
+                        }
+                        finished = true
+                    }
+                } catch (e: Exception) {
+                    lastErr = e
+                    if (!coroutineContext.isActive) throw e
                 }
-                if (!coroutineContext.isActive) error("Загрузка отменена")
+            }
+
+            if (!finished) {
+                throw (lastErr ?: IllegalStateException("Не удалось скачать модель"))
+            }
+            if (!tmp.exists() || tmp.length() < minValidBytes) {
+                error("Файл модели повреждён или неполный (${tmp.length() / (1024 * 1024)} МБ)")
             }
             if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) error("Не удалось сохранить модель")
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
             setActiveModelId(context, spec.id)
             onProgress(1f)
+            val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
             _downloadState.value = ModelDownloadUiState(
                 downloadingId = null,
                 progress = 1f,
                 statusText = "Модель ${spec.name} скачана и выбрана",
+                isError = false,
+                downloadedIds = ids,
                 version = _downloadState.value.version + 1,
             )
             dest
         }.onFailure { err ->
+            val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
             if (_downloadState.value.downloadingId == spec.id) {
                 _downloadState.value = _downloadState.value.copy(
                     downloadingId = null,
                     statusText = "Ошибка загрузки: ${err.message}",
+                    isError = true,
+                    downloadedIds = ids,
                 )
             }
         }
