@@ -33,13 +33,13 @@ fun SettingsScreen(
 
     var section by remember { mutableIntStateOf(0) } // 0 = Оформление, 1 = Плеер, 2 = Whisper, 3 = Синхронизация
 
-    // Whisper states
-    var activeModelId by remember { mutableStateOf(WhisperModelManager.getActiveModelId(context)) }
+    // Whisper states (backed by process-wide Foreground Service StateFlow — never lost on tab switch or minimize!)
+    val dlState by WhisperModelManager.downloadState.collectAsState()
+    var activeModelId by remember(dlState.version) {
+        mutableStateOf(WhisperModelManager.getActiveModelId(context))
+    }
     var asrLang by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
-    var refreshTick by remember { mutableIntStateOf(0) }
-    var downloadingId by remember { mutableStateOf<String?>(null) }
-    var downloadProgress by remember { mutableFloatStateOf(0f) }
-    var whisperStatus by remember { mutableStateOf<String?>(null) }
+    var localWhisperMsg by remember { mutableStateOf<String?>(null) }
 
     // LAN Sync states
     var peers by remember { mutableStateOf<List<PeerInfo>>(emptyList()) }
@@ -240,16 +240,17 @@ fun SettingsScreen(
                                 }
                             }
                         }
-                        if (whisperStatus != null) {
+                        val shownMsg = dlState.statusText ?: localWhisperMsg
+                        if (shownMsg != null) {
                             Spacer(Modifier.height(6.dp))
-                            Text(whisperStatus!!, color = pal.success, fontSize = 12.sp)
+                            Text(shownMsg, color = pal.success, fontSize = 12.sp)
                         }
                     }
 
-                    items(WhisperModelManager.MODELS, key = { "${it.id}_$refreshTick" }) { spec ->
+                    items(WhisperModelManager.MODELS, key = { "${it.id}_${dlState.version}" }) { spec ->
                         val downloaded = WhisperModelManager.isDownloaded(context, spec)
                         val isActive = downloaded && activeModelId == spec.id
-                        val isDownloading = downloadingId == spec.id
+                        val isDownloading = dlState.downloadingId == spec.id
 
                         Column(
                             Modifier
@@ -274,37 +275,30 @@ fun SettingsScreen(
                             Text(spec.note, color = pal.muted, fontSize = 12.sp)
                             if (isDownloading) {
                                 LinearProgressIndicator(
-                                    progress = { downloadProgress },
+                                    progress = { dlState.progress },
                                     modifier = Modifier.fillMaxWidth(),
                                     color = pal.accent,
                                     trackColor = pal.surface3,
                                 )
-                                Text("Загрузка: ${(downloadProgress * 100).toInt()}%", color = pal.muted, fontSize = 12.sp)
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Загрузка в фоне: ${(dlState.progress * 100).toInt()}%", color = pal.muted, fontSize = 12.sp)
+                                    TextButton(onClick = { WhisperModelManager.cancelBackgroundDownload(context) }) {
+                                        Text("Пауза", color = pal.mutedDim, fontSize = 12.sp)
+                                    }
+                                }
                             } else {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (!downloaded) {
                                         Button(
                                             onClick = {
-                                                if (downloadingId == null) {
-                                                    downloadingId = spec.id
-                                                    downloadProgress = 0f
-                                                    whisperStatus = null
-                                                    scope.launch {
-                                                        val res = WhisperModelManager.downloadModel(context, spec) { p ->
-                                                            downloadProgress = p
-                                                        }
-                                                        downloadingId = null
-                                                        res.onSuccess {
-                                                            activeModelId = spec.id
-                                                            refreshTick++
-                                                            whisperStatus = "Модель ${spec.name} скачана"
-                                                        }.onFailure { err ->
-                                                            whisperStatus = "Ошибка: ${err.message}"
-                                                        }
-                                                    }
-                                                }
+                                                localWhisperMsg = null
+                                                WhisperModelManager.startBackgroundDownload(context, spec)
                                             },
-                                            enabled = downloadingId == null,
+                                            enabled = dlState.downloadingId == null,
                                             colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
                                             shape = shape,
                                         ) { Text("Скачать (${spec.sizeMb} МБ)", color = pal.accentFg) }
@@ -314,7 +308,7 @@ fun SettingsScreen(
                                                 onClick = {
                                                     WhisperModelManager.setActiveModelId(context, spec.id)
                                                     activeModelId = spec.id
-                                                    whisperStatus = "Выбрана ${spec.name}"
+                                                    localWhisperMsg = "Выбрана ${spec.name}"
                                                 },
                                                 colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
                                                 shape = shape,
@@ -323,8 +317,6 @@ fun SettingsScreen(
                                         OutlinedButton(
                                             onClick = {
                                                 WhisperModelManager.deleteModel(context, spec)
-                                                refreshTick++
-                                                whisperStatus = "Удалена ${spec.name}"
                                             },
                                             shape = shape,
                                         ) { Text("Удалить", color = pal.muted) }

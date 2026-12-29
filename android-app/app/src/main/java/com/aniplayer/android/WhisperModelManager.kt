@@ -2,12 +2,24 @@ package com.aniplayer.android
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+
+data class ModelDownloadUiState(
+    val downloadingId: String? = null,
+    val progress: Float = 0f,
+    val statusText: String? = null,
+    val version: Int = 0,
+)
 
 data class WhisperModelSpec(
     val id: String,
@@ -108,14 +120,48 @@ object WhisperModelManager {
         return MODELS.firstOrNull { isDownloaded(context, it) }
     }
 
+    private val _downloadState = MutableStateFlow(ModelDownloadUiState())
+    val downloadState: StateFlow<ModelDownloadUiState> = _downloadState.asStateFlow()
+
+    fun startBackgroundDownload(context: Context, spec: WhisperModelSpec) {
+        if (_downloadState.value.downloadingId != null) return
+        _downloadState.value = _downloadState.value.copy(
+            downloadingId = spec.id,
+            progress = 0f,
+            statusText = "Загрузка ${spec.name} в фоне...",
+        )
+        ModelDownloadService.start(context, spec.id)
+    }
+
+    fun cancelBackgroundDownload(context: Context) {
+        ModelDownloadService.cancel(context)
+    }
+
+    fun markCancelled() {
+        _downloadState.value = _downloadState.value.copy(
+            downloadingId = null,
+            progress = 0f,
+            statusText = "Загрузка приостановлена (можно докачать позже)",
+        )
+    }
+
     fun deleteModel(context: Context, spec: WhisperModelSpec): Boolean {
         val f = modelFile(context, spec)
         val tmp = File(modelsDir(context), "${spec.fileName}.part")
         tmp.delete()
-        return f.delete()
+        val ok = f.delete()
+        _downloadState.value = _downloadState.value.copy(
+            statusText = "Удалена ${spec.name}",
+            version = _downloadState.value.version + 1,
+        )
+        return ok
     }
 
-    suspend fun downloadModel(
+    /**
+     * Resumable HTTP Range download running inside ModelDownloadService so leaving Settings
+     * or minimizing the app NEVER cancels or loses download progress.
+     */
+    suspend fun runResumableDownload(
         context: Context,
         spec: WhisperModelSpec,
         onProgress: (Float) -> Unit,
@@ -123,31 +169,60 @@ object WhisperModelManager {
         runCatching {
             val dest = modelFile(context, spec)
             val tmp = File(modelsDir(context), "${spec.fileName}.part")
-            val req = Request.Builder().url(spec.url).build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val existingBytes = if (tmp.exists()) tmp.length() else 0L
+
+            val reqBuilder = Request.Builder().url(spec.url)
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) error("HTTP ${resp.code}")
+                val isResume = resp.code == 206 && existingBytes > 0L
                 val body = resp.body ?: error("Empty body")
-                val total = body.contentLength().takeIf { it > 0 }
-                    ?: (spec.sizeMb.toLong() * 1024L * 1024L)
-                var readTotal = 0L
+                val contentLen = body.contentLength()
+                val total = if (contentLen > 0L) {
+                    if (isResume) existingBytes + contentLen else contentLen
+                } else {
+                    spec.sizeMb.toLong() * 1024L * 1024L
+                }
+                var readTotal = if (isResume) existingBytes else 0L
                 val buf = ByteArray(64 * 1024)
                 body.byteStream().use { input ->
-                    FileOutputStream(tmp).use { out ->
-                        while (true) {
+                    FileOutputStream(tmp, isResume).use { out ->
+                        while (coroutineContext.isActive) {
                             val n = input.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
                             readTotal += n
-                            onProgress((readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f))
+                            val pct = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                            _downloadState.value = _downloadState.value.copy(
+                                downloadingId = spec.id,
+                                progress = pct,
+                            )
+                            onProgress(pct)
                         }
                     }
                 }
+                if (!coroutineContext.isActive) error("Загрузка отменена")
             }
             if (dest.exists()) dest.delete()
             if (!tmp.renameTo(dest)) error("Не удалось сохранить модель")
             setActiveModelId(context, spec.id)
             onProgress(1f)
+            _downloadState.value = ModelDownloadUiState(
+                downloadingId = null,
+                progress = 1f,
+                statusText = "Модель ${spec.name} скачана и выбрана",
+                version = _downloadState.value.version + 1,
+            )
             dest
+        }.onFailure { err ->
+            if (_downloadState.value.downloadingId == spec.id) {
+                _downloadState.value = _downloadState.value.copy(
+                    downloadingId = null,
+                    statusText = "Ошибка загрузки: ${err.message}",
+                )
+            }
         }
     }
 
