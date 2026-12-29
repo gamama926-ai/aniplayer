@@ -703,45 +703,46 @@ fun WatchScreen(
                                     pal = pal,
                                     label = dlProgress?.let { "Загрузка ${(it * 100).toInt()}%" } ?: "Скачать серию",
                                     onClick = {
-                                        if (dlProgress != null) return@ActionChip
-                                        val urlToDl = activeUrl
-                                        val refToDl = activeReferer
-                                        val epNum = currentEp?.number ?: currentEpNum
-                                        val qLbl = selectedQuality?.let { "${it}p" } ?: "Авто"
-                                        dlProgress = 0.01f
-                                        dlStatus = null
-                                        scope.launch {
-                                            val id = "${release.id}_${audioMode}_ep${epNum}_${System.currentTimeMillis()}"
-                                            val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
-                                            val res = HlsMediaHelper.downloadHlsToTs(
-                                                hlsUrl = urlToDl,
-                                                referer = refToDl,
-                                                destFile = dest,
-                                                onProgress = { p -> dlProgress = p },
-                                            )
-                                            dlProgress = null
-                                            res.onSuccess { f ->
-                                                val list = HlsMediaHelper.loadDownloads(context).toMutableList()
-                                                list.add(
-                                                    0,
-                                                    OfflineDownloadItem(
-                                                        id = id,
-                                                        releaseId = release.id,
-                                                        title = release.titleRu,
-                                                        poster = release.posterUrl,
-                                                        episode = epNum,
-                                                        mode = audioMode,
-                                                        qualityLabel = qLbl,
-                                                        filePath = f.absolutePath,
-                                                        sizeBytes = f.length(),
-                                                        createdAt = System.currentTimeMillis(),
-                                                    )
+                                        if (dlProgress == null) {
+                                            val urlToDl = activeUrl
+                                            val refToDl = activeReferer
+                                            val epNum = currentEp?.number ?: currentEpNum
+                                            val qLbl = selectedQuality?.let { "${it}p" } ?: "Авто"
+                                            dlProgress = 0.01f
+                                            dlStatus = null
+                                            scope.launch {
+                                                val id = "${release.id}_${audioMode}_ep${epNum}_${System.currentTimeMillis()}"
+                                                val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
+                                                val res = HlsMediaHelper.downloadHlsToTs(
+                                                    hlsUrl = urlToDl,
+                                                    referer = refToDl,
+                                                    destFile = dest,
+                                                    onProgress = { p -> dlProgress = p },
                                                 )
-                                                HlsMediaHelper.saveDownloads(context, list)
-                                                onDownloadsChanged()
-                                                dlStatus = "Серия $epNum сохранена офлайн"
-                                            }.onFailure { err ->
-                                                dlStatus = "Ошибка загрузки: ${err.message}"
+                                                dlProgress = null
+                                                res.onSuccess { f ->
+                                                    val list = HlsMediaHelper.loadDownloads(context).toMutableList()
+                                                    list.add(
+                                                        0,
+                                                        OfflineDownloadItem(
+                                                            id = id,
+                                                            releaseId = release.id,
+                                                            title = release.titleRu,
+                                                            poster = release.posterUrl,
+                                                            episode = epNum,
+                                                            mode = audioMode,
+                                                            qualityLabel = qLbl,
+                                                            filePath = f.absolutePath,
+                                                            sizeBytes = f.length(),
+                                                            createdAt = System.currentTimeMillis(),
+                                                        )
+                                                    )
+                                                    HlsMediaHelper.saveDownloads(context, list)
+                                                    onDownloadsChanged()
+                                                    dlStatus = "Серия $epNum сохранена офлайн"
+                                                }.onFailure { err ->
+                                                    dlStatus = "Ошибка загрузки: ${err.message}"
+                                                }
                                             }
                                         }
                                     },
@@ -1106,26 +1107,27 @@ fun WatchScreen(
                 if (activeModel != null && activeUrl != null) {
                     Button(
                         onClick = {
-                            if (asrRunning) return@Button
-                            asrRunning = true
-                            asrStatus = "Запуск Whisper (${activeModel.name})..."
-                            scope.launch {
-                                val res = if (offlineFilePath != null) {
-                                    WhisperModelManager.transcribeLocalFile(context, offlineFilePath) { st ->
-                                        asrStatus = st
-                                    }.map { AnimeApi.parseSrtOrVtt(it) }
-                                } else {
-                                    HlsMediaHelper.transcribeHlsEpisode(context, activeUrl, activeReferer) { st ->
-                                        asrStatus = st
+                            if (!asrRunning) {
+                                asrRunning = true
+                                asrStatus = "Запуск Whisper (${activeModel.name})..."
+                                scope.launch {
+                                    val res = if (offlineFilePath != null) {
+                                        WhisperModelManager.transcribeLocalFile(context, offlineFilePath) { st ->
+                                            asrStatus = st
+                                        }.map { AnimeApi.parseSrtOrVtt(it) }
+                                    } else {
+                                        HlsMediaHelper.transcribeHlsEpisode(context, activeUrl, activeReferer) { st ->
+                                            asrStatus = st
+                                        }
                                     }
-                                }
-                                asrRunning = false
-                                res.onSuccess { cues ->
-                                    subCues = cues
-                                    subEnabled = true
-                                    asrStatus = "Готово: ${cues.size} реплик"
-                                }.onFailure { err ->
-                                    asrStatus = "Ошибка: ${err.message}"
+                                    asrRunning = false
+                                    res.onSuccess { cues ->
+                                        subCues = cues
+                                        subEnabled = true
+                                        asrStatus = "Готово: ${cues.size} реплик"
+                                    }.onFailure { err ->
+                                        asrStatus = "Ошибка: ${err.message}"
+                                    }
                                 }
                             }
                         },

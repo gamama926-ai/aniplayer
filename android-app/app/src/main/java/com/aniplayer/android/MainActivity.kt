@@ -305,8 +305,9 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             onRetry = ::reloadHome,
                             onOpenRelease = { rel -> openRelease(rel.id) },
                             onResumeHistory = { h ->
-                                val id = h.anilibertyId ?: return@HomeMobileScreen
-                                openRelease(id, h.episode, h.time, h.mode)
+                                h.anilibertyId?.let { id ->
+                                    openRelease(id, h.episode, h.time, h.mode)
+                                }
                             },
                         )
                         1 -> LibraryMobileScreen(
@@ -314,8 +315,9 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             bookmarks = state.bookmarks,
                             downloads = offlineDownloads,
                             onOpen = { b ->
-                                val id = b.anilibertyId ?: return@LibraryMobileScreen
-                                openRelease(id)
+                                b.anilibertyId?.let { id ->
+                                    openRelease(id)
+                                }
                             },
                             onOpenDownload = { d ->
                                 val rel = AnimeRelease(

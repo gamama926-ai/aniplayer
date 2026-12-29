@@ -285,21 +285,22 @@ fun SettingsScreen(
                                     if (!downloaded) {
                                         Button(
                                             onClick = {
-                                                if (downloadingId != null) return@Button
-                                                downloadingId = spec.id
-                                                downloadProgress = 0f
-                                                whisperStatus = null
-                                                scope.launch {
-                                                    val res = WhisperModelManager.downloadModel(context, spec) { p ->
-                                                        downloadProgress = p
-                                                    }
-                                                    downloadingId = null
-                                                    res.onSuccess {
-                                                        activeModelId = spec.id
-                                                        refreshTick++
-                                                        whisperStatus = "Модель ${spec.name} скачана"
-                                                    }.onFailure { err ->
-                                                        whisperStatus = "Ошибка: ${err.message}"
+                                                if (downloadingId == null) {
+                                                    downloadingId = spec.id
+                                                    downloadProgress = 0f
+                                                    whisperStatus = null
+                                                    scope.launch {
+                                                        val res = WhisperModelManager.downloadModel(context, spec) { p ->
+                                                            downloadProgress = p
+                                                        }
+                                                        downloadingId = null
+                                                        res.onSuccess {
+                                                            activeModelId = spec.id
+                                                            refreshTick++
+                                                            whisperStatus = "Модель ${spec.name} скачана"
+                                                        }.onFailure { err ->
+                                                            whisperStatus = "Ошибка: ${err.message}"
+                                                        }
                                                     }
                                                 }
                                             },
