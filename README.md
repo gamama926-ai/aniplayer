@@ -5,7 +5,11 @@
 <h1 align="center">AniPlayer</h1>
 
 <p align="center">
-  Десктопный и мобильный аниме-плеер с интерактивными субтитрами, переводчиком, локальной транскрибацией речи (Whisper) и интервальным обучением английскому и японскому языкам.
+  Desktop and mobile anime player with interactive subtitles, contextual hover translator, on-device Whisper speech transcription, and FSRS-4.5 language learning for English & Japanese.
+</p>
+
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ru.md">Русский</a>
 </p>
 
 <p align="center">
@@ -16,48 +20,48 @@
 
 ---
 
-## Скачать готовые сборки
+## Downloads
 
-Все готовые файлы автоматически собираются и публикуются в разделе **[Releases](https://github.com/gamama926-ai/aniplayer/releases/latest)**.
+Prebuilt binaries for all platforms are automatically built and published under **[Releases](https://github.com/gamama926-ai/aniplayer/releases/latest)**.
 
-| Платформа | Архитектура | Файл | Что нужно для запуска |
+| Platform | Architecture | Release File | Requirements |
 |---|---|---|---|
-| **Linux** | `x86_64` | `aniplayer-linux-x86_64.tar.gz` | GStreamer 1.0 (`gstreamer1-plugins-good/bad/ugly`) и `ffmpeg` |
-| **Windows** | `x86_64` | `aniplayer-windows-x86_64.zip` | Распаковать архив, запустить `aniplayer.exe` (GStreamer Runtime) |
+| **Linux** | `x86_64` | `aniplayer-linux-x86_64.tar.gz` | GStreamer 1.0 (`gstreamer1-plugins-good/bad/ugly`) and `ffmpeg` |
+| **Windows** | `x86_64` | `aniplayer-windows-x86_64.zip` | Extract and run `aniplayer.exe` (GStreamer Runtime required) |
 | **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | `aniplayer-macos-arm64.tar.gz` / `aniplayer-macos-x86_64.tar.gz` | `brew install gstreamer ffmpeg` |
-| **Android** | `arm64-v8a` + `x86_64` | `aniplayer-android.apk` | Android 8.0+ (API 26), включает нативный `whisper.cpp` |
+| **Android** | `arm64-v8a` + `x86_64` | `aniplayer-android.apk` | Android 8.0+ (API 26), includes native `whisper.cpp` |
 
 ---
 
-## Возможности
+## Features
 
-### Плеер (Linux / Windows / macOS)
-- **Озвучка и субтитры:** быстрое переключение RU Dub (AniLibria), ENG Dub и Оригинал + субтитры.
-- **Интерактивные субтитры:** наведение на английское или японское слово показывает контекстный перевод, альтернативные значения и идиомы; клик добавляет слово в словарь без дублей (лемматизация).
-- **Аудиоклипы из серий:** при сохранении слова в фоне вырезается короткий фрагмент голоса из серии и сохраняется таймкод для возврата к сцене в 1 клик.
-- **Удобство просмотра:** фоновая предзагрузка следующей серии, пакетное скачивание сезона (до 2 потоков), пропуск OP/ED, пресеты чёткости и баланс голоса/BGM.
-- **Интеграции:** AniList, Shikimori, Discord Rich Presence, MPRIS (Linux).
+### Desktop Player (Linux / Windows / macOS)
+- **Audio & Subtitles:** instant switching between RU Dub (AniLibria), ENG Dub, and Original Japanese audio with subtitles.
+- **Interactive Subtitles:** hover any English or Japanese word for contextual translation, alternative meanings, and idioms; click to save to your dictionary without inflected duplicates (automatic lemmatization).
+- **Real Episode Audio Clips:** clicking a subtitle word asynchronously captures a short audio clip from the episode and saves the exact timestamp so you can jump back to the scene in one click.
+- **Playback Comfort:** background next-episode preloading, batch season downloads (up to 2 concurrent jobs), OP/ED skip, image sharpness presets, and voice/BGM audio balance.
+- **Integrations:** AniList, Shikimori, Discord Rich Presence, and Linux MPRIS media controls.
 
-### Обучение языкам (EN / JP)
-- **Интервальное повторение (FSRS-4.5):** 4 оценки (`Снова`, `Трудно`, `Хорошо`, `Легко`) с предпросмотром интервалов.
-- **Отдельные сессии:** переключение между **Английским** и **Японским**.
-- **8 режимов:** Карточки, В контексте (Cloze), Аудирование, Сборка фразы, Правописание (с допуском опечаток и автофокусом), Выбор, Пары, Спринт 60с.
-- **Озвучка:** живой клип из серии (если записан) или кэшированный TTS с предзагрузкой следующей карточки.
+### Language Learning (EN / JP)
+- **Spaced Repetition (FSRS-4.5):** 4 rating levels (`Again`, `Hard`, `Good`, `Easy`) with next-interval previews.
+- **Separate Language Tracks:** dedicated sessions and statistics for **English** and **Japanese**.
+- **8 Practice Modes:** Flashcards, Contextual Cloze, Listening, Sentence Builder, Typing (with typo tolerance and auto-focus), Multiple Choice, Match Pairs, and 60s Sprint.
+- **Audio Playback:** plays the captured anime voice clip when available, or cached TTS with background next-card prefetching.
 
-### Локальная синхронизация по Wi-Fi (ПК ↔ Android)
-- Устройства на одном роутере находят друг друга через **UDP broadcast (`47777`)** и объединяют словарь, историю и закладки по локальному HTTP (`47778..47788`) без облака и аккаунтов.
-- Встроенный мобильный веб-компаньон открывается в браузере телефона по локальному адресу из **Настройки → Интеграции**.
+### Local Wi-Fi Sync (PC ↔ Android)
+- Devices on the same router discover each other automatically via **UDP broadcast (`47777`)** and merge vocabulary, watch history, and bookmarks over local HTTP (`47778..47788`) — no cloud or accounts required.
+- Built-in mobile web companion accessible from any phone browser via the local address shown in **Settings → Integrations**.
 
-### Android (`android-app/`)
-- Нативное приложение на **Kotlin + Jetpack Compose + Media3 (ExoPlayer)**.
-- Каталог, поиск, просмотр HLS, обучение (EN / JP + системный TTS) и Wi-Fi синхронизация с ПК.
-- **Локальный Whisper (`whisper.cpp`):** в разделе **Настройки** можно скачать и выбрать любую модель (`Tiny`, `Base`, `Small Q5_1`, `Small FP16`, `Large-v3 Turbo Q5_0`) для распознавания речи на устройстве.
+### Android App (`android-app/`)
+- Native client built with **Kotlin + Jetpack Compose + Media3 (ExoPlayer)**.
+- Catalog, search, HLS playback, EN/JP flashcard training with system TTS, and 1-tap Wi-Fi sync with PC.
+- **On-Device Whisper (`whisper.cpp`):** download and switch between 5 GGML models (`Tiny`, `Base`, `Small Q5_1`, `Small FP16`, `Large-v3 Turbo Q5_0`) directly in **Settings** for offline speech-to-subtitle transcription.
 
 ---
 
-## Сборка из исходников
+## Build from Source
 
-### ПК (Rust)
+### Desktop (Rust)
 ```bash
 cd rust-app
 cargo build --release
@@ -69,4 +73,4 @@ git clone --depth 1 https://github.com/ggerganov/whisper.cpp.git android-app/app
 cd android-app
 gradle assembleDebug
 ```
-Готовый APK появится в `android-app/app/build/outputs/apk/debug/app-debug.apk`.
+The compiled APK will be generated at `android-app/app/build/outputs/apk/debug/app-debug.apk`.
