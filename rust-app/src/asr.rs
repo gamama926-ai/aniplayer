@@ -19,8 +19,10 @@ use url::Url;
 
 pub fn asr_runtime_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Roaming")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("aniplayer").join("asr")
 }
@@ -39,8 +41,10 @@ pub fn is_asr_installed() -> bool {
 
 pub fn asr_cache_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Local")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("aniplayer").join("asr")
 }
@@ -604,7 +608,7 @@ fn download_and_decode_chunk(
         let playlist_path = work_dir.join("playlist.m3u8");
         fs::write(&playlist_path, m3u8_text).map_err(|e| e.to_string())?;
 
-        let output = Command::new("/usr/bin/ffmpeg")
+        let output = Command::new(if std::path::Path::new("/usr/bin/ffmpeg").exists() { "/usr/bin/ffmpeg" } else { "ffmpeg" })
             .args([
                 "-y",
                 "-loglevel",
@@ -641,7 +645,7 @@ fn download_and_decode_chunk(
 
 /// Decodes raw concatenated HLS media bytes directly via ffmpeg stdin -> raw 16kHz mono s16le PCM file in /dev/shm.
 fn decode_bytes_to_pcm(media_bytes: &[u8], out_pcm: &Path) -> Result<u64, String> {
-    let mut child = Command::new("/usr/bin/ffmpeg")
+    let mut child = Command::new(if std::path::Path::new("/usr/bin/ffmpeg").exists() { "/usr/bin/ffmpeg" } else { "ffmpeg" })
         .args([
             "-y",
             "-loglevel",
@@ -689,7 +693,7 @@ fn extract_via_ffmpeg_fallback(
         .strip_prefix("file://")
         .unwrap_or(raw_url)
         .to_string();
-    let mut ff_cmd = Command::new("/usr/bin/ffmpeg");
+    let mut ff_cmd = Command::new(if std::path::Path::new("/usr/bin/ffmpeg").exists() { "/usr/bin/ffmpeg" } else { "ffmpeg" });
     ff_cmd.args(["-y"]);
     if input_arg.starts_with("http://") || input_arg.starts_with("https://") {
         ff_cmd.args(["-allowed_extensions", "ALL", "-extension_picky", "0"]);

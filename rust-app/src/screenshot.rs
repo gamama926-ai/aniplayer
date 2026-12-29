@@ -7,6 +7,7 @@ pub fn pictures_dir() -> PathBuf {
     let base = std::env::var_os("XDG_PICTURES_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("AniPlayer")
 }

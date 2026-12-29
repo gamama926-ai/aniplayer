@@ -5,8 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn state_path() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Roaming")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("aniplayer").join("state.json")
 }

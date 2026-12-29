@@ -18,16 +18,20 @@ fn child_lock() -> &'static Mutex<Option<Child>> {
 
 fn tts_cache_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Local")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     base.join("aniplayer").join("tts")
 }
 
 pub fn clips_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Roaming")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("aniplayer").join("clips")
 }
@@ -217,7 +221,12 @@ pub fn capture_episode_clip_async(source_url: String, center_sec: f64, dest_path
         }
         let start = (center_sec - 1.5).max(0.0);
         let tmp = dest_path.with_extension("tmp.mp3");
-        let status = Command::new("/usr/bin/ffmpeg")
+        let ffmpeg_bin = if Path::new("/usr/bin/ffmpeg").exists() {
+            "/usr/bin/ffmpeg"
+        } else {
+            "ffmpeg"
+        };
+        let status = Command::new(ffmpeg_bin)
             .args([
                 "-y",
                 "-allowed_extensions",

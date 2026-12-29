@@ -24,8 +24,10 @@ pub struct DownloadProgress {
 
 pub fn downloads_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData/Roaming")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("aniplayer").join("downloads")
 }
@@ -189,7 +191,12 @@ impl DownloadManager {
             });
             ctx.request_repaint();
 
-            let mut cmd = Command::new("/usr/bin/ffmpeg");
+            let ffmpeg_bin = if std::path::Path::new("/usr/bin/ffmpeg").exists() {
+                "/usr/bin/ffmpeg"
+            } else {
+                "ffmpeg"
+            };
+            let mut cmd = Command::new(ffmpeg_bin);
             cmd.args([
                 "-y",
                 "-allowed_extensions",
