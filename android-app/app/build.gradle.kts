@@ -44,6 +44,7 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs += listOf("-opt-in=androidx.media3.common.util.UnstableApi")
     }
     buildFeatures {
         compose = true
@@ -63,6 +64,7 @@ dependencies {
     // Media3 ExoPlayer (HLS + Subtitles + Picture-in-Picture ready)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-datasource:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
 
     // Networking, JSON, Posters

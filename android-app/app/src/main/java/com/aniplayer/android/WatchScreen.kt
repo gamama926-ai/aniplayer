@@ -45,7 +45,11 @@ import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(
+    ExperimentalLayoutApi::class,
+    ExperimentalMaterial3Api::class,
+    androidx.media3.common.util.UnstableApi::class,
+)
 @Composable
 fun WatchScreen(
     pal: Palette,
