@@ -102,19 +102,6 @@ fun WatchScreen(
         }
     }
 
-    // Proper Android Back gesture: exit fullscreen first, then save progress & leave watch screen
-    BackHandler {
-        if (isFullscreen) {
-            isFullscreen = false
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        } else {
-            if (currentEp != null) {
-                onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
-            }
-            onBack()
-        }
-    }
-
     // Subtitles, AniZone stream, Whisper ASR & offline download states
     var subEnabled by remember { mutableStateOf(true) }
     var subTracks by remember { mutableStateOf<List<SubTrack>>(emptyList()) }
@@ -151,6 +138,19 @@ fun WatchScreen(
     }
 
     val player = remember { ExoPlayer.Builder(context).build() }
+
+    // Proper Android Back gesture: exit fullscreen first, then save progress & leave watch screen
+    BackHandler {
+        if (isFullscreen) {
+            isFullscreen = false
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            if (currentEp != null) {
+                onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
+            }
+            onBack()
+        }
+    }
 
     // Resolve AniZone stream + subtitles when ENG Dub or Original is selected
     LaunchedEffect(release.id, currentEpNum, audioMode, offlineFilePath) {
