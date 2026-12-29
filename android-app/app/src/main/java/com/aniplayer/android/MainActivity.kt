@@ -7,12 +7,12 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -28,22 +28,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import java.util.Locale
-
-private val BgDark = Color(0xFF0F1115)
-private val SurfaceDark = Color(0xFF161920)
-private val Surface2 = Color(0xFF1F242E)
-private val BorderCol = Color(0xFF2A303D)
-private val TextMain = Color(0xFFEEF1F7)
-private val TextMuted = Color(0xFF929BAB)
-private val Accent = Color(0xFFE5484D)
-private val Success = Color(0xFF30A46C)
 
 class MainActivity : ComponentActivity() {
     private var tts: TextToSpeech? = null
@@ -67,95 +54,220 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class WatchLaunch(
+    val release: AnimeRelease,
+    val episode: Int,
+    val positionSec: Double,
+    val mode: String,
+)
+
 @Composable
 fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var tab by remember { mutableIntStateOf(0) }
+    var settings by remember { mutableStateOf(SettingsStore.load(context)) }
+    val pal = remember(settings.theme) { Palette.forTheme(settings.theme) }
+
+    var tab by remember { mutableIntStateOf(0) } // 0 = Главная, 1 = Библиотека, 2 = Обучение, 3 = Настройки
     var state by remember { mutableStateOf(LanSyncManager.loadLocalState(context)) }
     var latest by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
-    var activeRelease by remember { mutableStateOf<AnimeRelease?>(null) }
-    var activeEpisode by remember { mutableStateOf<EpisodeStream?>(null) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var loadingHome by remember { mutableStateOf(true) }
+    var watchLaunch by remember { mutableStateOf<WatchLaunch?>(null) }
+    var searchOpen by remember { mutableStateOf(false) }
+
+    fun updateSettings(next: MobileSettings) {
+        settings = next
+        SettingsStore.save(context, next)
+    }
+
+    fun openRelease(id: Long, ep: Int = 1, posSec: Double = 0.0, mode: String = settings.defaultMode) {
+        scope.launch {
+            val full = AnimeApi.fetchReleaseDetails(id) ?: return@launch
+            val hist = state.history.find { it.anilibertyId == id }
+            val startEp = if (ep > 0) ep else (hist?.episode ?: 1)
+            val startPos = if (posSec > 0.0) posSec else (if (hist?.episode == startEp) hist.time else 0.0)
+            watchLaunch = WatchLaunch(full, startEp, startPos, mode)
+        }
+    }
 
     LaunchedEffect(Unit) {
         latest = AnimeApi.fetchLatest()
+        loadingHome = false
     }
 
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            background = BgDark,
-            surface = SurfaceDark,
-            primary = Accent,
-            onBackground = TextMain,
-            onSurface = TextMain,
+    val colorScheme = if (pal.isLight) {
+        lightColorScheme(
+            background = pal.bg,
+            surface = pal.surface,
+            primary = pal.accent,
+            onPrimary = pal.accentFg,
+            onBackground = pal.text,
+            onSurface = pal.text,
         )
-    ) {
-        if (activeRelease != null) {
+    } else {
+        darkColorScheme(
+            background = pal.bg,
+            surface = pal.surface,
+            primary = pal.accent,
+            onPrimary = pal.accentFg,
+            onBackground = pal.text,
+            onSurface = pal.text,
+        )
+    }
+
+    MaterialTheme(colorScheme = colorScheme) {
+        val launch = watchLaunch
+        if (launch != null) {
+            val animeKey = "anilib:${launch.release.id}"
+            val curBm = state.bookmarks.find { it.key == animeKey || it.anilibertyId == launch.release.id }?.status
             WatchScreen(
-                release = activeRelease!!,
-                episode = activeEpisode,
-                onSelectEpisode = { ep ->
-                    activeEpisode = ep
+                pal = pal,
+                settings = settings,
+                onUpdateSettings = ::updateSettings,
+                release = launch.release,
+                initialEpisode = launch.episode,
+                initialPositionSec = launch.positionSec,
+                initialMode = launch.mode,
+                currentBookmarkStatus = curBm,
+                onSetBookmark = { newStatus ->
                     val now = System.currentTimeMillis()
-                    val key = "anilib:${activeRelease!!.id}"
-                    val updated = HistoryItem(
-                        key = key,
-                        anilibertyId = activeRelease!!.id,
-                        titleRu = activeRelease!!.titleRu,
-                        titleEn = activeRelease!!.titleEn,
-                        title = activeRelease!!.titleRu,
-                        poster = activeRelease!!.posterUrl,
-                        episode = ep.number,
-                        mode = "ru_dub",
+                    val rest = state.bookmarks.filterNot { it.key == animeKey || it.anilibertyId == launch.release.id }
+                    val nextList = if (newStatus == null) {
+                        rest
+                    } else {
+                        listOf(
+                            BookmarkItem(
+                                key = animeKey,
+                                anilibertyId = launch.release.id,
+                                titleRu = launch.release.titleRu,
+                                titleEn = launch.release.titleEn,
+                                title = launch.release.titleRu,
+                                poster = launch.release.posterUrl,
+                                status = newStatus,
+                                knownEpisodes = launch.release.episodes.size,
+                                latestEpisodes = launch.release.episodes.size,
+                                updatedAt = now,
+                            )
+                        ) + rest
+                    }
+                    state = state.copy(bookmarks = nextList)
+                    LanSyncManager.saveLocalState(context, state)
+                },
+                onSaveProgress = { ep, mode, posSec, durSec ->
+                    val now = System.currentTimeMillis()
+                    val item = HistoryItem(
+                        key = animeKey,
+                        anilibertyId = launch.release.id,
+                        titleRu = launch.release.titleRu,
+                        titleEn = launch.release.titleEn,
+                        title = launch.release.titleRu,
+                        poster = launch.release.posterUrl,
+                        episode = ep,
+                        mode = mode,
+                        time = posSec,
+                        duration = durSec,
                         updatedAt = now,
                     )
-                    val nextHist = listOf(updated) + state.history.filterNot { it.key == key }
+                    val nextHist = listOf(item) + state.history.filterNot { it.key == animeKey || it.anilibertyId == launch.release.id }
                     state = state.copy(history = nextHist.take(200))
                     LanSyncManager.saveLocalState(context, state)
                 },
-                onBack = {
-                    activeRelease = null
-                    activeEpisode = null
-                }
+                onSaveWordToVocab = { word, tr, ctxSent, ep, tsMs ->
+                    val now = System.currentTimeMillis()
+                    val wKey = word.lowercase()
+                    val existing = state.vocab.find { it.key == wKey }
+                    val nextVocab = if (existing != null) {
+                        state.vocab.map {
+                            if (it.key == wKey) it.copy(
+                                translation = it.translation.ifBlank { tr },
+                                context = it.context.ifBlank { ctxSent },
+                                lastSeenAt = now,
+                            ) else it
+                        }
+                    } else {
+                        listOf(
+                            VocabWord(
+                                word = word,
+                                key = wKey,
+                                lang = AnimeApi.detectLang(word),
+                                translation = tr,
+                                context = ctxSent,
+                                animeTitle = launch.release.titleRu,
+                                animeKey = animeKey,
+                                episode = ep,
+                                timestampMs = tsMs,
+                                addedAt = now,
+                                dueAt = now,
+                            )
+                        ) + state.vocab
+                    }
+                    state = state.copy(vocab = nextVocab)
+                    LanSyncManager.saveLocalState(context, state)
+                },
+                onBack = { watchLaunch = null },
             )
             return@MaterialTheme
         }
 
         Scaffold(
-            containerColor = BgDark,
+            containerColor = pal.bg,
             bottomBar = {
-                NavigationBar(containerColor = SurfaceDark) {
+                NavigationBar(
+                    containerColor = pal.surface,
+                    tonalElevation = 0.dp,
+                ) {
                     NavigationBarItem(
                         selected = tab == 0,
-                        onClick = { tab = 0 },
+                        onClick = { tab = 0; searchOpen = false },
                         icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text("Главная") }
+                        label = { Text("Главная", fontSize = 11.sp) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.accent,
+                            selectedTextColor = pal.accent,
+                            unselectedIconColor = pal.muted,
+                            unselectedTextColor = pal.muted,
+                            indicatorColor = pal.surface2,
+                        ),
                     )
                     NavigationBarItem(
                         selected = tab == 1,
-                        onClick = { tab = 1 },
-                        icon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        label = { Text("Поиск") }
+                        onClick = { tab = 1; searchOpen = false },
+                        icon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
+                        label = { Text("Библиотека", fontSize = 11.sp) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.accent,
+                            selectedTextColor = pal.accent,
+                            unselectedIconColor = pal.muted,
+                            unselectedTextColor = pal.muted,
+                            indicatorColor = pal.surface2,
+                        ),
                     )
                     NavigationBarItem(
                         selected = tab == 2,
-                        onClick = { tab = 2 },
+                        onClick = { tab = 2; searchOpen = false },
                         icon = { Icon(Icons.Default.School, contentDescription = null) },
-                        label = { Text("Обучение") }
+                        label = { Text("Обучение", fontSize = 11.sp) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.accent,
+                            selectedTextColor = pal.accent,
+                            unselectedIconColor = pal.muted,
+                            unselectedTextColor = pal.muted,
+                            indicatorColor = pal.surface2,
+                        ),
                     )
                     NavigationBarItem(
                         selected = tab == 3,
-                        onClick = { tab = 3 },
-                        icon = { Icon(Icons.Default.Sync, contentDescription = null) },
-                        label = { Text("Синхр.") }
-                    )
-                    NavigationBarItem(
-                        selected = tab == 4,
-                        onClick = { tab = 4 },
+                        onClick = { tab = 3; searchOpen = false },
                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text("Настройки") }
+                        label = { Text("Настройки", fontSize = 11.sp) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.accent,
+                            selectedTextColor = pal.accent,
+                            unselectedIconColor = pal.muted,
+                            unselectedTextColor = pal.muted,
+                            indicatorColor = pal.surface2,
+                        ),
                     )
                 }
             }
@@ -164,46 +276,59 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(pad)
-                    .background(BgDark)
+                    .background(pal.bg)
             ) {
-                when (tab) {
-                    0 -> HomeGridScreen(
-                        releases = latest,
-                        history = state.history,
+                if (searchOpen) {
+                    SearchOverlay(
+                        pal = pal,
+                        onClose = { searchOpen = false },
                         onOpen = { rel ->
-                            scope.launch {
-                                val full = AnimeApi.fetchReleaseDetails(rel.id) ?: rel
-                                activeRelease = full
-                                activeEpisode = full.episodes.firstOrNull()
-                            }
-                        }
+                            searchOpen = false
+                            openRelease(rel.id)
+                        },
                     )
-                    1 -> SearchScreen(
-                        onOpen = { rel ->
-                            scope.launch {
-                                val full = AnimeApi.fetchReleaseDetails(rel.id) ?: rel
-                                activeRelease = full
-                                activeEpisode = full.episodes.firstOrNull()
-                            }
-                        }
-                    )
-                    2 -> VocabMobileScreen(
-                        vocab = state.vocab,
-                        onSpeak = onSpeak,
-                        onUpdateVocab = { updated ->
-                            state = state.copy(vocab = updated)
-                            LanSyncManager.saveLocalState(context, state)
-                        }
-                    )
-                    3 -> LanSyncScreen(
-                        state = state,
-                        statusMsg = statusMsg,
-                        onSynced = { merged, msg ->
-                            state = merged
-                            statusMsg = msg
-                        }
-                    )
-                    4 -> SettingsScreen()
+                } else {
+                    when (tab) {
+                        0 -> HomeMobileScreen(
+                            pal = pal,
+                            loading = loadingHome,
+                            releases = latest,
+                            history = state.history,
+                            onSearchClick = { searchOpen = true },
+                            onOpenRelease = { rel -> openRelease(rel.id) },
+                            onResumeHistory = { h ->
+                                val id = h.anilibertyId ?: return@HomeMobileScreen
+                                openRelease(id, h.episode, h.time, h.mode)
+                            },
+                        )
+                        1 -> LibraryMobileScreen(
+                            pal = pal,
+                            bookmarks = state.bookmarks,
+                            onOpen = { b ->
+                                val id = b.anilibertyId ?: return@LibraryMobileScreen
+                                openRelease(id)
+                            },
+                        )
+                        2 -> VocabScreen(
+                            pal = pal,
+                            vocab = state.vocab,
+                            onSpeak = onSpeak,
+                            onUpdateVocab = { next ->
+                                state = state.copy(vocab = next)
+                                LanSyncManager.saveLocalState(context, state)
+                            },
+                        )
+                        3 -> SettingsScreen(
+                            pal = pal,
+                            settings = settings,
+                            onUpdateSettings = ::updateSettings,
+                            syncState = state,
+                            onSynced = { merged, _ ->
+                                state = merged
+                                LanSyncManager.saveLocalState(context, merged)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -211,84 +336,374 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
 }
 
 @Composable
-private fun HomeGridScreen(
+private fun HomeMobileScreen(
+    pal: Palette,
+    loading: Boolean,
     releases: List<AnimeRelease>,
     history: List<HistoryItem>,
-    onOpen: (AnimeRelease) -> Unit,
+    onSearchClick: () -> Unit,
+    onOpenRelease: (AnimeRelease) -> Unit,
+    onResumeHistory: (HistoryItem) -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().padding(14.dp)) {
-        Text("AniPlayer", color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        if (history.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Последнее: ${history.first().title}, серия ${history.first().episode}",
-                color = TextMuted,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(148.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            items(releases) { item ->
-                Column(
+    val shape = RoundedCornerShape(4.dp)
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().background(pal.bg),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        // Top header with Search button
+        item {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("AniPlayer", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Box(
                     Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(SurfaceDark)
-                        .border(1.dp, BorderCol, RoundedCornerShape(4.dp))
-                        .clickable { onOpen(item) }
+                        .clip(shape)
+                        .background(pal.surface)
+                        .border(1.dp, pal.border, shape)
+                        .clickable(onClick = onSearchClick)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    AsyncImage(
-                        model = item.posterUrl,
-                        contentDescription = item.titleRu,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxWidth().height(200.dp),
-                    )
-                    Text(
-                        item.titleRu,
-                        color = TextMain,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(8.dp),
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Default.Search, contentDescription = "Поиск", tint = pal.muted, modifier = Modifier.size(16.dp))
+                        Text("Поиск", color = pal.muted, fontSize = 13.sp)
+                    }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun SearchScreen(onOpen: (AnimeRelease) -> Unit) {
-    val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
-
-    Column(Modifier.fillMaxSize().padding(14.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = { q ->
-                query = q
-                scope.launch { results = AnimeApi.search(q) }
-            },
-            placeholder = { Text("Поиск аниме...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(12.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(results) { item ->
+        // Hero spotlight card
+        val hero = releases.firstOrNull()
+        if (hero != null) {
+            item {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(SurfaceDark)
-                        .border(1.dp, BorderCol, RoundedCornerShape(4.dp))
+                        .clip(shape)
+                        .background(pal.surface)
+                        .border(1.dp, pal.border, shape)
+                        .clickable { onOpenRelease(hero) }
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    AsyncImage(
+                        model = hero.posterUrl,
+                        contentDescription = hero.titleRu,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.width(104.dp).height(148.dp).clip(shape),
+                    )
+                    Column(
+                        Modifier.weight(1f).height(148.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                hero.titleRu,
+                                color = pal.text,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val meta = listOfNotNull(hero.year?.toString(), hero.type).joinToString("  ")
+                            if (meta.isNotEmpty()) {
+                                Text(meta, color = pal.muted, fontSize = 12.sp)
+                            }
+                            if (hero.description.isNotBlank()) {
+                                Text(
+                                    hero.description,
+                                    color = pal.muted,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = { onOpenRelease(hero) },
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                            shape = shape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            Text("Смотреть", color = pal.accentFg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Continue Watching horizontal rail (from synced or local history)
+        if (history.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Продолжить просмотр",
+                        color = pal.text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(history.take(12), key = { it.key }) { h ->
+                            val frac = if (h.duration > 10.0) (h.time / h.duration).toFloat().coerceIn(0f, 1f) else 0f
+                            Column(
+                                Modifier
+                                    .width(142.dp)
+                                    .clip(shape)
+                                    .background(pal.surface)
+                                    .border(1.dp, pal.border, shape)
+                                    .clickable { onResumeHistory(h) }
+                            ) {
+                                Box(Modifier.fillMaxWidth().height(92.dp).background(pal.surface2)) {
+                                    AsyncImage(
+                                        model = h.poster,
+                                        contentDescription = h.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    if (frac > 0.01f) {
+                                        Box(
+                                            Modifier
+                                                .align(Alignment.BottomStart)
+                                                .fillMaxWidth()
+                                                .height(3.dp)
+                                                .background(Color.Black.copy(alpha = 0.6f))
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth(frac)
+                                                    .fillMaxHeight()
+                                                    .background(pal.accent)
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        h.title,
+                                        color = pal.text,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        "Серия ${h.episode}",
+                                        color = pal.muted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Latest releases 2-column grid
+        item {
+            Text("Новинки", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        if (loading) {
+            item {
+                Text("Загрузка каталога...", color = pal.muted, fontSize = 13.sp)
+            }
+        } else {
+            items(releases.drop(1).chunked(2)) { pair ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    pair.forEach { rel ->
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .clickable { onOpenRelease(rel) }
+                        ) {
+                            AsyncImage(
+                                model = rel.posterUrl,
+                                contentDescription = rel.titleRu,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxWidth().height(210.dp).background(pal.surface2),
+                            )
+                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    rel.titleRu,
+                                    color = pal.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                rel.year?.let {
+                                    Text("$it", color = pal.mutedDim, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryMobileScreen(
+    pal: Palette,
+    bookmarks: List<BookmarkItem>,
+    onOpen: (BookmarkItem) -> Unit,
+) {
+    val shape = RoundedCornerShape(4.dp)
+    var filter by remember { mutableStateOf<String?>(null) }
+
+    val filtered = remember(bookmarks, filter) {
+        if (filter == null) bookmarks else bookmarks.filter { it.status == filter }
+    }
+
+    Column(Modifier.fillMaxSize().background(pal.bg).padding(16.dp)) {
+        Text(
+            if (bookmarks.isEmpty()) "Библиотека" else "Библиотека (${bookmarks.size})",
+            color = pal.text,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                null to "Все",
+                "watching" to "Смотрю",
+                "planned" to "В планах",
+                "completed" to "Просмотрено",
+                "favorite" to "Избранное",
+            ).forEach { (st, lbl) ->
+                val act = filter == st
+                Box(
+                    Modifier
+                        .clip(shape)
+                        .background(if (act) pal.accent else pal.surface2)
+                        .border(1.dp, if (act) pal.accent else pal.border, shape)
+                        .clickable { filter = st }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(lbl, color = if (act) pal.accentFg else pal.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        if (filtered.isEmpty()) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(pal.surface)
+                    .padding(24.dp)
+            ) {
+                Text(
+                    "В этом разделе пока пусто. Откройте любое аниме и добавьте его в библиотеку.",
+                    color = pal.muted,
+                    fontSize = 14.sp,
+                )
+            }
+            return
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(filtered.chunked(2)) { pair ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    pair.forEach { b ->
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .clickable { onOpen(b) }
+                        ) {
+                            AsyncImage(
+                                model = b.poster,
+                                contentDescription = b.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxWidth().height(200.dp).background(pal.surface2),
+                            )
+                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    b.title,
+                                    color = pal.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(bookmarkLabel(b.status), color = pal.muted, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchOverlay(
+    pal: Palette,
+    onClose: () -> Unit,
+    onOpen: (AnimeRelease) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val shape = RoundedCornerShape(4.dp)
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
+
+    Column(Modifier.fillMaxSize().background(pal.bg).padding(16.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { q ->
+                    query = q
+                    scope.launch { results = AnimeApi.search(q) }
+                },
+                placeholder = { Text("Поиск аниме...") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onClose) {
+                Text("Закрыть", color = pal.muted)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(results, key = { it.id }) { item ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(pal.surface)
+                        .border(1.dp, pal.border, shape)
                         .clickable { onOpen(item) }
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -297,509 +712,16 @@ private fun SearchScreen(onOpen: (AnimeRelease) -> Unit) {
                         model = item.posterUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(54.dp, 76.dp).clip(RoundedCornerShape(4.dp)),
+                        modifier = Modifier.size(54.dp, 76.dp).clip(shape),
                     )
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text(item.titleRu, color = TextMain, fontWeight = FontWeight.SemiBold)
-                        Text(item.titleEn, color = TextMuted, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun VocabMobileScreen(
-    vocab: List<VocabWord>,
-    onSpeak: (String, String) -> Unit,
-    onUpdateVocab: (List<VocabWord>) -> Unit,
-) {
-    var langScope by remember { mutableIntStateOf(0) } // 0 = EN, 1 = JP only
-    var idx by remember { mutableIntStateOf(0) }
-    var revealed by remember { mutableStateOf(false) }
-
-    val enCount = vocab.count { it.lang != "ja" }
-    val jaCount = vocab.count { it.lang == "ja" }
-    val scoped = remember(vocab, langScope) {
-        vocab.filter { if (langScope == 1) it.lang == "ja" else it.lang != "ja" }
-            .sortedBy { it.dueAt }
-    }
-
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Обучение", color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = langScope == 0,
-                onClick = { langScope = 0; idx = 0; revealed = false },
-                label = { Text("Английский ($enCount)") }
-            )
-            FilterChip(
-                selected = langScope == 1,
-                onClick = { langScope = 1; idx = 0; revealed = false },
-                label = { Text("Японский ($jaCount)") }
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-
-        if (scoped.isEmpty()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(SurfaceDark)
-                    .padding(24.dp)
-            ) {
-                Text(
-                    "Нет слов для выбранного языка. Синхронизируйтесь с ПК во вкладке «Синхр.».",
-                    color = TextMuted,
-                )
-            }
-            return
-        }
-
-        val current = scoped[idx % scoped.size]
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(4.dp))
-                .background(SurfaceDark)
-                .border(1.dp, BorderCol, RoundedCornerShape(4.dp))
-                .padding(20.dp)
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    if (current.animeTitle.isNotBlank()) "${current.animeTitle}, серия ${current.episode}" else current.lang.uppercase(),
-                    color = TextMuted,
-                    fontSize = 12.sp,
-                )
-                IconButton(onClick = { onSpeak(current.word, current.lang) }) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = "Произнести", tint = TextMain)
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Text(current.word, color = TextMain, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-            if (current.context.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(current.context, color = TextMuted, fontSize = 14.sp)
-            }
-            Spacer(Modifier.height(20.dp))
-
-            if (!revealed) {
-                Button(
-                    onClick = {
-                        revealed = true
-                        onSpeak(current.word, current.lang)
-                    },
-                    shape = RoundedCornerShape(4.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Показать перевод")
-                }
-            } else {
-                HorizontalDivider(color = BorderCol)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    current.translation.ifBlank { "Нет перевода" },
-                    color = TextMain,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (current.contextTranslation.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(current.contextTranslation, color = TextMuted, fontSize = 13.sp)
-                }
-                Spacer(Modifier.height(18.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val now = System.currentTimeMillis()
-                            val next = vocab.map {
-                                if (it.key == current.key) it.copy(
-                                    wrong = it.wrong + 1,
-                                    level = (it.level - 1).coerceAtLeast(0),
-                                    dueAt = now + 10 * 60_000L,
-                                    lastSeenAt = now,
-                                ) else it
-                            }
-                            onUpdateVocab(next)
-                            idx++
-                            revealed = false
-                        },
-                        shape = RoundedCornerShape(4.dp),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Снова") }
-                    Button(
-                        onClick = {
-                            val now = System.currentTimeMillis()
-                            val next = vocab.map {
-                                if (it.key == current.key) it.copy(
-                                    correct = it.correct + 1,
-                                    level = (it.level + 1).coerceAtMost(5),
-                                    dueAt = now + (it.level + 1).coerceAtLeast(1) * 86_400_000L,
-                                    lastSeenAt = now,
-                                ) else it
-                            }
-                            onUpdateVocab(next)
-                            idx++
-                            revealed = false
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Success),
-                        shape = RoundedCornerShape(4.dp),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Хорошо") }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LanSyncScreen(
-    state: SyncPayload,
-    statusMsg: String?,
-    onSynced: (SyncPayload, String) -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var peers by remember { mutableStateOf<List<PeerInfo>>(emptyList()) }
-    var scanning by remember { mutableStateOf(false) }
-    var manualUrl by remember { mutableStateOf("") }
-
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Синхронизация по Wi-Fi", color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Слов: ${state.vocab.size}   История: ${state.history.size}   Закладки: ${state.bookmarks.size}",
-            color = TextMuted,
-            fontSize = 13.sp,
-        )
-        Spacer(Modifier.height(14.dp))
-        Button(
-            onClick = {
-                scanning = true
-                scope.launch {
-                    peers = LanSyncManager.discoverPeers()
-                    scanning = false
-                }
-            },
-            enabled = !scanning,
-            shape = RoundedCornerShape(4.dp),
-        ) {
-            Text(if (scanning) "Поиск ПК в сети..." else "Найти ПК в локальной сети")
-        }
-
-        if (statusMsg != null) {
-            Spacer(Modifier.height(10.dp))
-            Text(statusMsg, color = Success, fontSize = 13.sp)
-        }
-
-        Spacer(Modifier.height(14.dp))
-        peers.forEach { p ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(SurfaceDark)
-                    .border(1.dp, BorderCol, RoundedCornerShape(4.dp))
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text(p.deviceName, color = TextMain, fontWeight = FontWeight.SemiBold)
-                    Text("${p.ip}:${p.port}", color = TextMuted, fontSize = 12.sp)
-                }
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val res = LanSyncManager.syncWithPeer(
-                                context,
-                                "http://${p.ip}:${p.port}",
-                                state,
-                            )
-                            res.onSuccess { merged ->
-                                onSynced(merged, "Синхронизировано с ${p.deviceName}")
-                            }.onFailure { err ->
-                                onSynced(state, "Ошибка: ${err.message}")
-                            }
+                        Text(item.titleRu, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        if (item.titleEn != item.titleRu) {
+                            Text(item.titleEn, color = pal.muted, fontSize = 12.sp)
                         }
-                    },
-                    shape = RoundedCornerShape(4.dp),
-                ) { Text("Синхр.") }
-            }
-        }
-
-        Spacer(Modifier.height(18.dp))
-        OutlinedTextField(
-            value = manualUrl,
-            onValueChange = { manualUrl = it },
-            placeholder = { Text("http://192.168.1.x:47778") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(
-            onClick = {
-                if (manualUrl.isNotBlank()) {
-                    scope.launch {
-                        val res = LanSyncManager.syncWithPeer(context, manualUrl, state)
-                        res.onSuccess { merged ->
-                            onSynced(merged, "Синхронизация завершена")
-                        }.onFailure { err ->
-                            onSynced(state, "Ошибка: ${err.message}")
-                        }
-                    }
-                }
-            },
-            shape = RoundedCornerShape(4.dp),
-        ) { Text("Подключить вручную") }
-    }
-}
-
-@Composable
-private fun WatchScreen(
-    release: AnimeRelease,
-    episode: EpisodeStream?,
-    onSelectEpisode: (EpisodeStream) -> Unit,
-    onBack: () -> Unit,
-) {
-    val context = LocalContext.current
-    val player = remember { ExoPlayer.Builder(context).build() }
-
-    LaunchedEffect(episode?.bestUrl()) {
-        val url = episode?.bestUrl() ?: return@LaunchedEffect
-        player.setMediaItem(MediaItem.fromUri(url))
-        player.prepare()
-        player.playWhenReady = true
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { player.release() }
-    }
-
-    Column(Modifier.fillMaxSize().background(BgDark)) {
-        Row(
-            Modifier.fillMaxWidth().padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "Назад", tint = TextMain)
-            }
-            Text(
-                release.titleRu,
-                color = TextMain,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        AndroidView(
-            factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
-            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(
-            "Серии (${release.episodes.size})",
-            color = TextMain,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 14.dp),
-        )
-        val activeModel = remember { WhisperModelManager.activeDownloadedModel(context) }
-        Text(
-            if (activeModel != null) {
-                "ИИ-субтитры на устройстве: ${activeModel.name}"
-            } else {
-                "ИИ-субтитры: скачайте модель Whisper в Настройках"
-            },
-            color = TextMuted,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-        )
-        Spacer(Modifier.height(8.dp))
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(72.dp),
-            contentPadding = PaddingValues(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(release.episodes) { ep ->
-                val active = ep.number == episode?.number
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (active) Accent else Surface2)
-                        .clickable { onSelectEpisode(ep) }
-                ) {
-                    Text(
-                        "${ep.number}",
-                        color = if (active) Color.White else TextMain,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsScreen() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var activeModelId by remember { mutableStateOf(WhisperModelManager.getActiveModelId(context)) }
-    var asrLang by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
-    var refreshTick by remember { mutableIntStateOf(0) }
-    var downloadingId by remember { mutableStateOf<String?>(null) }
-    var downloadProgress by remember { mutableFloatStateOf(0f) }
-    var statusText by remember { mutableStateOf<String?>(null) }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item {
-            Text("Настройки", color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                if (WhisperNative.isLoaded) {
-                    "Движок whisper.cpp готов (локально на телефоне)"
-                } else {
-                    "Нативная библиотека whisper.cpp будет активна в релизной сборке APK"
-                },
-                color = if (WhisperNative.isLoaded) Success else TextMuted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(12.dp))
-            Text("Язык распознавания речи", color = TextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("auto" to "Авто", "en" to "EN", "ja" to "JP", "ru" to "RU").forEach { (code, lbl) ->
-                    FilterChip(
-                        selected = asrLang == code,
-                        onClick = {
-                            asrLang = code
-                            WhisperModelManager.setAsrLang(context, code)
-                        },
-                        label = { Text(lbl) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Text("Модели Whisper (на устройстве)", color = TextMain, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            if (statusText != null) {
-                Spacer(Modifier.height(6.dp))
-                Text(statusText!!, color = Success, fontSize = 12.sp)
-            }
-        }
-
-        items(WhisperModelManager.MODELS, key = { "${it.id}_$refreshTick" }) { spec ->
-            val downloaded = WhisperModelManager.isDownloaded(context, spec)
-            val isActive = downloaded && activeModelId == spec.id
-            val isDownloading = downloadingId == spec.id
-
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(SurfaceDark)
-                    .border(
-                        1.dp,
-                        if (isActive) Accent else BorderCol,
-                        RoundedCornerShape(4.dp),
-                    )
-                    .padding(14.dp)
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(spec.name, color = TextMain, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        Text("${spec.sizeMb} МБ", color = TextMuted, fontSize = 12.sp)
-                    }
-                    if (isActive) {
-                        Text("Активна", color = Success, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(spec.note, color = TextMuted, fontSize = 12.sp)
-
-                if (isDownloading) {
-                    Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(
-                        progress = { downloadProgress },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = Accent,
-                        trackColor = Surface2,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "Скачивание: ${(downloadProgress * 100).toInt()}%",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                    )
-                } else {
-                    Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!downloaded) {
-                            Button(
-                                onClick = {
-                                    if (downloadingId != null) return@Button
-                                    downloadingId = spec.id
-                                    downloadProgress = 0f
-                                    statusText = null
-                                    scope.launch {
-                                        val res = WhisperModelManager.downloadModel(context, spec) { p ->
-                                            downloadProgress = p
-                                        }
-                                        downloadingId = null
-                                        res.onSuccess {
-                                            activeModelId = spec.id
-                                            refreshTick++
-                                            statusText = "Модель ${spec.name} скачана и выбрана"
-                                        }.onFailure { err ->
-                                            statusText = "Ошибка загрузки: ${err.message}"
-                                        }
-                                    }
-                                },
-                                enabled = downloadingId == null,
-                                shape = RoundedCornerShape(4.dp),
-                            ) {
-                                Text("Скачать (${spec.sizeMb} МБ)")
-                            }
-                        } else {
-                            if (!isActive) {
-                                Button(
-                                    onClick = {
-                                        WhisperModelManager.setActiveModelId(context, spec.id)
-                                        activeModelId = spec.id
-                                        statusText = "Выбрана модель ${spec.name}"
-                                    },
-                                    shape = RoundedCornerShape(4.dp),
-                                ) { Text("Выбрать") }
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    WhisperModelManager.deleteModel(context, spec)
-                                    refreshTick++
-                                    statusText = "Модель ${spec.name} удалена"
-                                },
-                                shape = RoundedCornerShape(4.dp),
-                            ) { Text("Удалить") }
+                        item.year?.let {
+                            Text("$it", color = pal.mutedDim, fontSize = 11.sp)
                         }
                     }
                 }

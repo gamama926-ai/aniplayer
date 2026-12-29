@@ -94,6 +94,10 @@ data class AnimeRelease(
     val titleEn: String,
     val posterUrl: String?,
     val year: Int?,
+    val type: String? = null,
+    val description: String = "",
+    val genres: List<String> = emptyList(),
+    val episodesCount: Int? = null,
     val episodes: List<EpisodeStream> = emptyList(),
 )
 
@@ -103,6 +107,35 @@ data class EpisodeStream(
     val hls1080: String?,
     val hls720: String?,
     val hls480: String?,
+    val openingStartSec: Double? = null,
+    val openingStopSec: Double? = null,
+    val endingStartSec: Double? = null,
+    val endingStopSec: Double? = null,
 ) {
-    fun bestUrl(): String? = hls1080 ?: hls720 ?: hls480
+    fun availableQualities(): List<Pair<Int, String>> = buildList {
+        if (!hls1080.isNullOrBlank()) add(1080 to hls1080)
+        if (!hls720.isNullOrBlank()) add(720 to hls720)
+        if (!hls480.isNullOrBlank()) add(480 to hls480)
+    }
+
+    fun urlForQuality(q: Int?): String? {
+        val list = availableQualities()
+        if (q != null) {
+            list.find { it.first == q }?.let { return it.second }
+        }
+        return list.firstOrNull()?.second
+    }
 }
+
+data class SubtitleCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class SubTrack(
+    val label: String,
+    val lang: String,
+    val url: String? = null,
+    val inlineSrt: String? = null,
+)

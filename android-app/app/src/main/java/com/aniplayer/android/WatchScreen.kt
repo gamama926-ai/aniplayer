@@ -1,0 +1,786 @@
+package com.aniplayer.android
+
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun WatchScreen(
+    pal: Palette,
+    settings: MobileSettings,
+    onUpdateSettings: (MobileSettings) -> Unit,
+    release: AnimeRelease,
+    initialEpisode: Int,
+    initialPositionSec: Double,
+    initialMode: String,
+    currentBookmarkStatus: String?,
+    onSetBookmark: (String?) -> Unit,
+    onSaveProgress: (episode: Int, mode: String, posSec: Double, durSec: Double) -> Unit,
+    onSaveWordToVocab: (word: String, translation: String, context: String, ep: Int, tsMs: Long) -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val scope = rememberCoroutineScope()
+
+    var currentEpNum by remember(release.id) { mutableIntStateOf(initialEpisode.coerceAtLeast(1)) }
+    val currentEp = remember(release, currentEpNum) {
+        release.episodes.find { it.number == currentEpNum } ?: release.episodes.firstOrNull()
+    }
+    var audioMode by remember { mutableStateOf(initialMode.ifBlank { settings.defaultMode }) }
+    var selectedQuality by remember(currentEp) {
+        mutableStateOf(currentEp?.availableQualities()?.firstOrNull()?.first)
+    }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    // Subtitles & interactive word popup
+    var subEnabled by remember { mutableStateOf(true) }
+    var subCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var activeSubText by remember { mutableStateOf("") }
+    var currentPosSec by remember { mutableDoubleStateOf(initialPositionSec) }
+    var durationSec by remember { mutableDoubleStateOf(0.0) }
+    var showSubSheet by remember { mutableStateOf(false) }
+    var showQualitySheet by remember { mutableStateOf(false) }
+    var showBookmarkMenu by remember { mutableStateOf(false) }
+    var descExpanded by remember { mutableStateOf(false) }
+    var tappedWord by remember { mutableStateOf<String?>(null) }
+    var tappedWordTr by remember { mutableStateOf<String?>(null) }
+    var tappedContext by remember { mutableStateOf("") }
+    var wordSavedNotice by remember { mutableStateOf<String?>(null) }
+
+    val player = remember { ExoPlayer.Builder(context).build() }
+
+    // Load HLS stream when episode or quality changes
+    val streamUrl = currentEp?.urlForQuality(selectedQuality)
+    var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
+
+    LaunchedEffect(streamUrl) {
+        val url = streamUrl ?: return@LaunchedEffect
+        val keepPos = if (appliedInitialSeek) {
+            player.currentPosition.coerceAtLeast(0L)
+        } else {
+            (initialPositionSec * 1000.0).toLong().coerceAtLeast(0L)
+        }
+        appliedInitialSeek = true
+        player.setMediaItem(MediaItem.fromUri(url))
+        player.prepare()
+        if (keepPos > 1000L) {
+            player.seekTo(keepPos)
+        }
+        player.playbackParameters = PlaybackParameters(playbackSpeed)
+        player.playWhenReady = true
+    }
+
+    LaunchedEffect(playbackSpeed) {
+        player.playbackParameters = PlaybackParameters(playbackSpeed)
+    }
+
+    // Track position, active subtitle cue, auto-skip OP/ED, and periodic progress save
+    LaunchedEffect(player, currentEp, subCues, subEnabled, settings.subOffsetMs, settings.autoSkipOpEd) {
+        var tick = 0
+        while (true) {
+            val posMs = player.currentPosition.coerceAtLeast(0L)
+            val durMs = player.duration.coerceAtLeast(0L)
+            currentPosSec = posMs / 1000.0
+            if (durMs > 0L) durationSec = durMs / 1000.0
+
+            if (subEnabled && subCues.isNotEmpty()) {
+                val adj = posMs + settings.subOffsetMs
+                activeSubText = subCues.firstOrNull { adj in it.startMs..it.endMs }?.text.orEmpty()
+            } else {
+                activeSubText = ""
+            }
+
+            // Auto-skip OP/ED if enabled
+            if (settings.autoSkipOpEd && player.isPlaying && currentEp != null) {
+                val opS = currentEp.openingStartSec
+                val opE = currentEp.openingStopSec
+                if (opS != null && opE != null && currentPosSec >= opS && currentPosSec < opE - 1.5) {
+                    player.seekTo((opE * 1000.0).toLong())
+                }
+                val edS = currentEp.endingStartSec
+                val edE = currentEp.endingStopSec
+                if (edS != null && edE != null && currentPosSec >= edS && currentPosSec < edE - 1.5) {
+                    player.seekTo((edE * 1000.0).toLong())
+                }
+            }
+
+            // Save progress every 5 seconds
+            if (tick % 20 == 0 && currentEp != null && currentPosSec > 2.0) {
+                onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
+            }
+            tick++
+            delay(250)
+        }
+    }
+
+    // Auto-next episode on playback end
+    DisposableEffect(player, settings.autoNext, release, currentEpNum) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && settings.autoNext) {
+                    val nextEp = release.episodes.find { it.number == currentEpNum + 1 }
+                    if (nextEp != null) {
+                        currentEpNum = nextEp.number
+                    }
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (currentEp != null) {
+                onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
+            }
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            player.release()
+        }
+    }
+
+    // Skip OP/ED button visibility
+    val skipTargetSec: Pair<String, Double>? = remember(currentEp, currentPosSec) {
+        val ep = currentEp ?: return@remember null
+        val opS = ep.openingStartSec
+        val opE = ep.openingStopSec
+        if (opS != null && opE != null && currentPosSec >= opS && currentPosSec < opE - 1.5) {
+            return@remember "Пропустить опенинг" to opE
+        }
+        val edS = ep.endingStartSec
+        val edE = ep.endingStopSec
+        if (edS != null && edE != null && currentPosSec >= edS && currentPosSec < edE - 1.5) {
+            return@remember "Пропустить эндинг" to edE
+        }
+        null
+    }
+
+    val shape = RoundedCornerShape(4.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pal.bg)
+    ) {
+        // Top bar (hidden in fullscreen)
+        if (!isFullscreen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(pal.surface)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = {
+                    if (currentEp != null) {
+                        onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
+                    }
+                    onBack()
+                }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = pal.text)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        release.titleRu,
+                        color = pal.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (currentEp != null) {
+                        Text(
+                            "Серия ${currentEp.number}",
+                            color = pal.muted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+                Box {
+                    TextButton(onClick = { showBookmarkMenu = true }) {
+                        Text(
+                            bookmarkLabel(currentBookmarkStatus),
+                            color = if (currentBookmarkStatus != null) pal.accent else pal.muted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showBookmarkMenu,
+                        onDismissRequest = { showBookmarkMenu = false },
+                        containerColor = pal.surface2,
+                    ) {
+                        listOf(
+                            "watching" to "Смотрю",
+                            "planned" to "В планах",
+                            "completed" to "Просмотрено",
+                            "favorite" to "Избранное",
+                        ).forEach { (id, lbl) ->
+                            DropdownMenuItem(
+                                text = { Text(lbl, color = if (currentBookmarkStatus == id) pal.accent else pal.text) },
+                                onClick = {
+                                    onSetBookmark(id)
+                                    showBookmarkMenu = false
+                                }
+                            )
+                        }
+                        if (currentBookmarkStatus != null) {
+                            HorizontalDivider(color = pal.border)
+                            DropdownMenuItem(
+                                text = { Text("Убрать из библиотеки", color = pal.badRed) },
+                                onClick = {
+                                    onSetBookmark(null)
+                                    showBookmarkMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Video player container + clickable subtitle overlay + OP/ED skip + fullscreen button
+        Box(
+            modifier = if (isFullscreen) {
+                Modifier.fillMaxSize().background(Color.Black)
+            } else {
+                Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
+            }
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        this.player = player
+                        useController = true
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            // Fullscreen toggle button (top-right inside video)
+            IconButton(
+                onClick = {
+                    isFullscreen = !isFullscreen
+                    activity?.requestedOrientation = if (isFullscreen) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .size(36.dp)
+                    .clip(shape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            ) {
+                Icon(
+                    if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                    contentDescription = "Полный экран",
+                    tint = Color.White,
+                )
+            }
+
+            // Skip OP/ED button
+            if (skipTargetSec != null) {
+                Button(
+                    onClick = { player.seekTo((skipTargetSec.second * 1000.0).toLong()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.surface.copy(alpha = 0.9f)),
+                    shape = shape,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 56.dp),
+                ) {
+                    Text(skipTargetSec.first, color = pal.text, fontSize = 12.sp)
+                }
+            }
+
+            // Interactive clickable subtitle overlay
+            if (activeSubText.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 48.dp)
+                        .then(
+                            if (settings.subBgStyle == 1) {
+                                Modifier
+                                    .clip(shape)
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        activeSubText.split(Regex("\\s+")).forEach { rawTok ->
+                            val clean = rawTok.trim { !it.isLetterOrDigit() && it != '\'' && it != '-' }
+                            Text(
+                                text = rawTok,
+                                color = Color.White,
+                                fontSize = settings.subFontSizeSp.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.clickable(enabled = clean.isNotEmpty()) {
+                                    player.pause()
+                                    tappedWord = clean
+                                    tappedWordTr = null
+                                    tappedContext = activeSubText
+                                    wordSavedNotice = null
+                                    scope.launch {
+                                        tappedWordTr = AnimeApi.translateWord(clean)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Everything below player (only in portrait / normal mode)
+        if (!isFullscreen) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                // Tapped subtitle word translation card
+                if (tappedWord != null) {
+                    item {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.accent, shape)
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(tappedWord!!, color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                TextButton(onClick = { tappedWord = null; player.play() }) {
+                                    Text("Закрыть", color = pal.muted, fontSize = 12.sp)
+                                }
+                            }
+                            Text(
+                                tappedWordTr ?: "Перевод...",
+                                color = pal.muted,
+                                fontSize = 14.sp,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        onSaveWordToVocab(
+                                            tappedWord!!,
+                                            tappedWordTr.orEmpty(),
+                                            tappedContext,
+                                            currentEp?.number ?: 1,
+                                            (currentPosSec * 1000.0).toLong(),
+                                        )
+                                        wordSavedNotice = "Добавлено в словарь"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                    shape = shape,
+                                ) {
+                                    Text("В словарь", color = pal.accentFg, fontSize = 13.sp)
+                                }
+                                if (wordSavedNotice != null) {
+                                    Text(
+                                        wordSavedNotice!!,
+                                        color = pal.success,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.align(Alignment.CenterVertically),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Player controls bar: Audio mode, Quality, Speed, Subtitles
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // Audio mode segmented row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                "ru_dub" to "RU Дубляж",
+                                "eng_dub" to "ENG Dub",
+                                "eng_sub" to "Оригинал",
+                            ).forEach { (id, lbl) ->
+                                val active = audioMode == id
+                                Box(
+                                    modifier = Modifier
+                                        .clip(shape)
+                                        .background(if (active) pal.accent else pal.surface2)
+                                        .border(1.dp, if (active) pal.accent else pal.border, shape)
+                                        .clickable { audioMode = id }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        lbl,
+                                        color = if (active) pal.accentFg else pal.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Quality, Speed, Subtitles, Prev/Next buttons
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ActionChip(
+                                pal = pal,
+                                label = selectedQuality?.let { "${it}p" } ?: "Качество",
+                                onClick = { showQualitySheet = true },
+                            )
+                            ActionChip(
+                                pal = pal,
+                                label = "Субтитры",
+                                onClick = { showSubSheet = true },
+                            )
+                            ActionChip(
+                                pal = pal,
+                                label = "${playbackSpeed}x",
+                                onClick = {
+                                    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                                    val nextIdx = (speeds.indexOf(playbackSpeed) + 1) % speeds.size
+                                    playbackSpeed = speeds[nextIdx]
+                                },
+                            )
+                            if (release.episodes.any { it.number == currentEpNum - 1 }) {
+                                ActionChip(
+                                    pal = pal,
+                                    label = "Пред. серия",
+                                    onClick = { currentEpNum -= 1 },
+                                )
+                            }
+                            if (release.episodes.any { it.number == currentEpNum + 1 }) {
+                                ActionChip(
+                                    pal = pal,
+                                    label = "След. серия",
+                                    onClick = { currentEpNum += 1 },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Episodes grid
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(pal.surface)
+                            .border(1.dp, pal.border, shape)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            "Серии (${release.episodes.size})",
+                            color = pal.text,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            release.episodes.forEach { ep ->
+                                val active = ep.number == currentEp?.number
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .widthIn(min = 52.dp)
+                                        .height(38.dp)
+                                        .clip(shape)
+                                        .background(if (active) pal.accent else pal.surface2)
+                                        .clickable {
+                                            if (currentEp != null) {
+                                                onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
+                                            }
+                                            appliedInitialSeek = false
+                                            currentEpNum = ep.number
+                                        }
+                                        .padding(horizontal = 10.dp)
+                                ) {
+                                    Text(
+                                        "${ep.number}",
+                                        color = if (active) pal.accentFg else pal.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Description, metadata and genres
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(pal.surface)
+                            .border(1.dp, pal.border, shape)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            release.titleRu,
+                            color = pal.text,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (release.titleEn.isNotBlank() && release.titleEn != release.titleRu) {
+                            Text(release.titleEn, color = pal.muted, fontSize = 13.sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            release.year?.let { Text("$it", color = pal.muted, fontSize = 12.sp) }
+                            release.type?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                            release.episodesCount?.let { Text("$it серий", color = pal.muted, fontSize = 12.sp) }
+                        }
+                        if (release.genres.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                release.genres.forEach { g ->
+                                    Box(
+                                        Modifier
+                                            .clip(shape)
+                                            .background(pal.surface2)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(g, color = pal.muted, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                        if (release.description.isNotBlank()) {
+                            Text(
+                                release.description,
+                                color = pal.muted,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                maxLines = if (descExpanded) Int.MAX_VALUE else 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (release.description.length > 180) {
+                                Text(
+                                    if (descExpanded) "Свернуть" else "Показать полностью",
+                                    color = pal.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.clickable { descExpanded = !descExpanded },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Quality selection bottom sheet
+    if (showQualitySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showQualitySheet = false },
+            containerColor = pal.surface,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Качество видео", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                val quals = currentEp?.availableQualities().orEmpty()
+                if (quals.isEmpty()) {
+                    Text("Для этой серии доступно только авто-качество", color = pal.muted, fontSize = 13.sp)
+                } else {
+                    quals.forEach { (q, _) ->
+                        val active = selectedQuality == q
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(if (active) pal.accent else pal.surface2)
+                                .clickable {
+                                    selectedQuality = q
+                                    showQualitySheet = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("${q}p", color = if (active) pal.accentFg else pal.text, fontWeight = FontWeight.Medium)
+                            if (active) {
+                                Text("Выбрано", color = pal.accentFg, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    // Subtitles & styling bottom sheet
+    if (showSubSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSubSheet = false },
+            containerColor = pal.surface,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Субтитры", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Показывать субтитры", color = pal.text, fontSize = 14.sp)
+                    Switch(checked = subEnabled, onCheckedChange = { subEnabled = it })
+                }
+
+                Column {
+                    Text(
+                        "Размер шрифта: ${settings.subFontSizeSp.toInt()} sp",
+                        color = pal.muted,
+                        fontSize = 13.sp,
+                    )
+                    Slider(
+                        value = settings.subFontSizeSp,
+                        onValueChange = { onUpdateSettings(settings.copy(subFontSizeSp = it)) },
+                        valueRange = 14f..30f,
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Стиль фона", color = pal.muted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1 to "Подложка", 0 to "Без фона").forEach { (st, lbl) ->
+                            val active = settings.subBgStyle == st
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(if (active) pal.accent else pal.surface2)
+                                    .clickable { onUpdateSettings(settings.copy(subBgStyle = st)) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(lbl, color = if (active) pal.accentFg else pal.text, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Сдвиг тайминга: ${settings.subOffsetMs / 1000.0} с",
+                        color = pal.muted,
+                        fontSize = 13.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionChip(pal, "-0.5с") {
+                            onUpdateSettings(settings.copy(subOffsetMs = settings.subOffsetMs - 500L))
+                        }
+                        ActionChip(pal, "Сброс") {
+                            onUpdateSettings(settings.copy(subOffsetMs = 0L))
+                        }
+                        ActionChip(pal, "+0.5с") {
+                            onUpdateSettings(settings.copy(subOffsetMs = settings.subOffsetMs + 500L))
+                        }
+                    }
+                }
+
+                val activeModel = WhisperModelManager.activeDownloadedModel(context)
+                Text(
+                    if (activeModel != null) {
+                        "Локальная модель Whisper: ${activeModel.name}"
+                    } else {
+                        "Модель Whisper не скачана (выберите в Настройках)"
+                    },
+                    color = pal.mutedDim,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionChip(pal: Palette, label: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(4.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(pal.surface2)
+            .border(1.dp, pal.border, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(label, color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+fun bookmarkLabel(status: String?): String = when (status) {
+    "watching" -> "Смотрю"
+    "planned" -> "В планах"
+    "completed" -> "Просмотрено"
+    "favorite" -> "Избранное"
+    else -> "В библиотеку"
+}

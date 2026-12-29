@@ -1,0 +1,439 @@
+package com.aniplayer.android
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+    pal: Palette,
+    settings: MobileSettings,
+    onUpdateSettings: (MobileSettings) -> Unit,
+    syncState: SyncPayload,
+    onSynced: (SyncPayload, String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val shape = RoundedCornerShape(4.dp)
+
+    var section by remember { mutableIntStateOf(0) } // 0 = Оформление, 1 = Плеер, 2 = Whisper, 3 = Синхронизация
+
+    // Whisper states
+    var activeModelId by remember { mutableStateOf(WhisperModelManager.getActiveModelId(context)) }
+    var asrLang by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var downloadingId by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var whisperStatus by remember { mutableStateOf<String?>(null) }
+
+    // LAN Sync states
+    var peers by remember { mutableStateOf<List<PeerInfo>>(emptyList()) }
+    var scanning by remember { mutableStateOf(false) }
+    var manualUrl by remember { mutableStateOf("") }
+    var syncNotice by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(pal.bg)
+            .padding(16.dp)
+    ) {
+        Text("Настройки", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+
+        // Clean section switcher
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf("Темы", "Плеер и сабы", "Whisper", "Wi-Fi синхр.").forEachIndexed { idx, lbl ->
+                val act = section == idx
+                Box(
+                    Modifier
+                        .clip(shape)
+                        .background(if (act) pal.accent else pal.surface2)
+                        .border(1.dp, if (act) pal.accent else pal.border, shape)
+                        .clickable { section = idx }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        lbl,
+                        color = if (act) pal.accentFg else pal.text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        when (section) {
+            // 1. Themes (all 12 PC themes)
+            0 -> {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AppTheme.entries.chunked(2)) { row ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            row.forEach { t ->
+                                val preview = Palette.forTheme(t)
+                                val active = settings.theme == t
+                                Column(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(shape)
+                                        .background(preview.surface)
+                                        .border(
+                                            if (active) 2.dp else 1.dp,
+                                            if (active) preview.accent else preview.border,
+                                            shape,
+                                        )
+                                        .clickable { onUpdateSettings(settings.copy(theme = t)) }
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        t.label,
+                                        color = preview.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(preview.accent)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Player & Subtitles settings
+            1 -> {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("Озвучка по умолчанию", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(
+                                    "ru_dub" to "RU Дубляж",
+                                    "eng_dub" to "ENG Dub",
+                                    "eng_sub" to "Оригинал",
+                                ).forEach { (id, lbl) ->
+                                    val act = settings.defaultMode == id
+                                    Box(
+                                        Modifier
+                                            .clip(shape)
+                                            .background(if (act) pal.accent else pal.surface2)
+                                            .clickable { onUpdateSettings(settings.copy(defaultMode = id)) }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    ) {
+                                        Text(lbl, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = pal.border)
+
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Автопереход к следующей серии", color = pal.text, fontSize = 14.sp)
+                                Switch(
+                                    checked = settings.autoNext,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(autoNext = it)) },
+                                )
+                            }
+
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Автопропуск OP и ED", color = pal.text, fontSize = 14.sp)
+                                Switch(
+                                    checked = settings.autoSkipOpEd,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(autoSkipOpEd = it)) },
+                                )
+                            }
+
+                            HorizontalDivider(color = pal.border)
+
+                            Column {
+                                Text(
+                                    "Размер субтитров: ${settings.subFontSizeSp.toInt()} sp",
+                                    color = pal.text,
+                                    fontSize = 14.sp,
+                                )
+                                Slider(
+                                    value = settings.subFontSizeSp,
+                                    onValueChange = { onUpdateSettings(settings.copy(subFontSizeSp = it)) },
+                                    valueRange = 14f..30f,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Whisper on-device models
+            2 -> {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        Text(
+                            if (WhisperNative.isLoaded) {
+                                "Движок whisper.cpp активен на устройстве"
+                            } else {
+                                "Движок whisper.cpp загрузится в сборке с NDK"
+                            },
+                            color = if (WhisperNative.isLoaded) pal.success else pal.muted,
+                            fontSize = 12.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("auto" to "Авто", "en" to "EN", "ja" to "JP", "ru" to "RU").forEach { (code, lbl) ->
+                                val act = asrLang == code
+                                Box(
+                                    Modifier
+                                        .clip(shape)
+                                        .background(if (act) pal.accent else pal.surface2)
+                                        .clickable {
+                                            asrLang = code
+                                            WhisperModelManager.setAsrLang(context, code)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(lbl, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        if (whisperStatus != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(whisperStatus!!, color = pal.success, fontSize = 12.sp)
+                        }
+                    }
+
+                    items(WhisperModelManager.MODELS, key = { "${it.id}_$refreshTick" }) { spec ->
+                        val downloaded = WhisperModelManager.isDownloaded(context, spec)
+                        val isActive = downloaded && activeModelId == spec.id
+                        val isDownloading = downloadingId == spec.id
+
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, if (isActive) pal.accent else pal.border, shape)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(spec.name, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(
+                                    if (isActive) "Активна" else "${spec.sizeMb} МБ",
+                                    color = if (isActive) pal.success else pal.muted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Text(spec.note, color = pal.muted, fontSize = 12.sp)
+                            if (isDownloading) {
+                                LinearProgressIndicator(
+                                    progress = { downloadProgress },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = pal.accent,
+                                    trackColor = pal.surface3,
+                                )
+                                Text("Загрузка: ${(downloadProgress * 100).toInt()}%", color = pal.muted, fontSize = 12.sp)
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (!downloaded) {
+                                        Button(
+                                            onClick = {
+                                                if (downloadingId != null) return@Button
+                                                downloadingId = spec.id
+                                                downloadProgress = 0f
+                                                whisperStatus = null
+                                                scope.launch {
+                                                    val res = WhisperModelManager.downloadModel(context, spec) { p ->
+                                                        downloadProgress = p
+                                                    }
+                                                    downloadingId = null
+                                                    res.onSuccess {
+                                                        activeModelId = spec.id
+                                                        refreshTick++
+                                                        whisperStatus = "Модель ${spec.name} скачана"
+                                                    }.onFailure { err ->
+                                                        whisperStatus = "Ошибка: ${err.message}"
+                                                    }
+                                                }
+                                            },
+                                            enabled = downloadingId == null,
+                                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                            shape = shape,
+                                        ) { Text("Скачать (${spec.sizeMb} МБ)", color = pal.accentFg) }
+                                    } else {
+                                        if (!isActive) {
+                                            Button(
+                                                onClick = {
+                                                    WhisperModelManager.setActiveModelId(context, spec.id)
+                                                    activeModelId = spec.id
+                                                    whisperStatus = "Выбрана ${spec.name}"
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                                shape = shape,
+                                            ) { Text("Выбрать", color = pal.accentFg) }
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                WhisperModelManager.deleteModel(context, spec)
+                                                refreshTick++
+                                                whisperStatus = "Удалена ${spec.name}"
+                                            },
+                                            shape = shape,
+                                        ) { Text("Удалить", color = pal.muted) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Wi-Fi LAN Sync
+            3 -> {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(pal.surface)
+                                .border(1.dp, pal.border, shape)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                "Слов: ${syncState.vocab.size}   История: ${syncState.history.size}   Библиотека: ${syncState.bookmarks.size}",
+                                color = pal.muted,
+                                fontSize = 13.sp,
+                            )
+                            Button(
+                                onClick = {
+                                    scanning = true
+                                    scope.launch {
+                                        peers = LanSyncManager.discoverPeers()
+                                        scanning = false
+                                        if (peers.isEmpty()) {
+                                            syncNotice = "ПК в локальной сети не найден"
+                                        }
+                                    }
+                                },
+                                enabled = !scanning,
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                shape = shape,
+                            ) {
+                                Text(if (scanning) "Поиск..." else "Найти ПК в Wi-Fi сети", color = pal.accentFg)
+                            }
+                            if (syncNotice != null) {
+                                Text(syncNotice!!, color = pal.success, fontSize = 12.sp)
+                            }
+                            peers.forEach { p ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(shape)
+                                        .background(pal.surface2)
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column {
+                                        Text(p.deviceName, color = pal.text, fontWeight = FontWeight.Medium)
+                                        Text("${p.ip}:${p.port}", color = pal.muted, fontSize = 12.sp)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                val res = LanSyncManager.syncWithPeer(
+                                                    context,
+                                                    "http://${p.ip}:${p.port}",
+                                                    syncState,
+                                                )
+                                                res.onSuccess { merged ->
+                                                    syncNotice = "Синхронизировано с ${p.deviceName}"
+                                                    onSynced(merged, syncNotice!!)
+                                                }.onFailure { err ->
+                                                    syncNotice = "Ошибка: ${err.message}"
+                                                }
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                        shape = shape,
+                                    ) { Text("Синхр.", color = pal.accentFg) }
+                                }
+                            }
+                            HorizontalDivider(color = pal.border)
+                            OutlinedTextField(
+                                value = manualUrl,
+                                onValueChange = { manualUrl = it },
+                                placeholder = { Text("http://192.168.1.x:47778") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (manualUrl.isNotBlank()) {
+                                        scope.launch {
+                                            val res = LanSyncManager.syncWithPeer(context, manualUrl, syncState)
+                                            res.onSuccess { merged ->
+                                                syncNotice = "Синхронизация завершена"
+                                                onSynced(merged, syncNotice!!)
+                                            }.onFailure { err ->
+                                                syncNotice = "Ошибка: ${err.message}"
+                                            }
+                                        }
+                                    }
+                                },
+                                shape = shape,
+                            ) { Text("Подключить вручную", color = pal.text) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
