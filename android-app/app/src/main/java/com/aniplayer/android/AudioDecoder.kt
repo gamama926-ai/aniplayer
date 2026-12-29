@@ -18,9 +18,11 @@ object AudioDecoder {
         extractor.setDataSource(filePath)
         var audioTrack = -1
         var format: MediaFormat? = null
+        val foundMimes = mutableListOf<String>()
         for (i in 0 until extractor.trackCount) {
             val f = extractor.getTrackFormat(i)
             val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+            foundMimes.add(mime)
             if (mime.startsWith("audio/")) {
                 audioTrack = i
                 format = f
@@ -29,7 +31,8 @@ object AudioDecoder {
         }
         if (audioTrack < 0 || format == null) {
             extractor.release()
-            return FloatArray(0)
+            val kb = runCatching { java.io.File(filePath).length() / 1024 }.getOrDefault(0L)
+            error("Аудиодорожка не найдена (треки: ${foundMimes.ifEmpty { listOf("нет") }.joinToString()}, ${kb} КБ)")
         }
         extractor.selectTrack(audioTrack)
         val mime = format.getString(MediaFormat.KEY_MIME)!!
@@ -46,7 +49,7 @@ object AudioDecoder {
         var sawInputEos = false
         var sawOutputEos = false
         var resampleAcc = 0.0
-        val step = sampleRate.toDouble() / TARGET_RATE.toDouble()
+        var step = sampleRate.toDouble() / TARGET_RATE.toDouble()
 
         try {
             while (!sawOutputEos && monoSamples.size < maxOut) {
@@ -70,6 +73,7 @@ object AudioDecoder {
                         val nf = codec.outputFormat
                         sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        step = sampleRate.toDouble() / TARGET_RATE.toDouble()
                     }
                     outIdx >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIdx)

@@ -191,6 +191,25 @@ fun SettingsScreen(
                                 )
                             }
 
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Субтитры ИИ (Whisper) заранее", color = pal.text, fontSize = 14.sp)
+                                    Text(
+                                        "Автоматически выбирать дорожку Whisper при открытии серии",
+                                        color = pal.muted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.preferAiSubtitles,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(preferAiSubtitles = it)) },
+                                )
+                            }
+
                             HorizontalDivider(color = pal.border)
 
                             Column {

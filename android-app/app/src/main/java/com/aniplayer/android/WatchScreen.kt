@@ -106,6 +106,9 @@ fun WatchScreen(
     var subEnabled by remember { mutableStateOf(true) }
     var subTracks by remember { mutableStateOf<List<SubTrack>>(emptyList()) }
     var selectedSubIdx by remember { mutableIntStateOf(-1) }
+    var aiSubSelected by remember { mutableStateOf(settings.preferAiSubtitles) }
+    var aiSubCues by remember(release.id, currentEpNum, audioMode) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var asrCompletedKey by remember { mutableStateOf<String?>(null) }
     var subCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var activeSubText by remember { mutableStateOf("") }
     var anizoneSlug by remember(release.id) { mutableStateOf<String?>(null) }
@@ -173,13 +176,15 @@ fun WatchScreen(
             anizoneStream = st
             subTracks = st.subtitles
             streamNotice = null
-            val defIdx = st.subtitles.indexOfFirst {
-                it.lang.startsWith("en", true) || it.label.contains("eng", true)
-            }.takeIf { it >= 0 } ?: if (st.subtitles.isNotEmpty()) 0 else -1
-            selectedSubIdx = defIdx
-            if (defIdx >= 0) {
-                st.subtitles[defIdx].url?.let { u ->
-                    subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer)
+            if (!aiSubSelected) {
+                val defIdx = st.subtitles.indexOfFirst {
+                    it.lang.startsWith("en", true) || it.label.contains("eng", true)
+                }.takeIf { it >= 0 } ?: if (st.subtitles.isNotEmpty()) 0 else -1
+                selectedSubIdx = defIdx
+                if (defIdx >= 0) {
+                    st.subtitles[defIdx].url?.let { u ->
+                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer)
+                    }
                 }
             }
         }.onFailure { err ->
@@ -195,7 +200,88 @@ fun WatchScreen(
         else -> currentEp?.urlForQuality(selectedQuality)
     }
     val activeReferer: String? = if (offlineFilePath == null && audioMode != "ru_dub") anizoneStream?.referer else null
+    val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}"
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
+
+    fun runWhisperAsr(forceRefresh: Boolean = false) {
+        val activeModel = WhisperModelManager.activeDownloadedModel(context)
+        val url = activeUrl
+        if (activeModel == null) {
+            asrStatus = "Сначала скачайте модель Whisper в Настройках"
+            return
+        }
+        if (url == null) {
+            asrStatus = "Ожидание потока серии для ИИ-субтитров..."
+            return
+        }
+        if (asrRunning) return
+        if (!forceRefresh) {
+            val cached = HlsMediaHelper.loadCachedAsr(context, asrCacheKey)
+            if (cached != null) {
+                aiSubCues = cached
+                subCues = cached
+                subEnabled = true
+                asrCompletedKey = asrCacheKey
+                asrStatus = "ИИ Whisper: ${cached.size} реплик (кэш)"
+                return
+            }
+        }
+        asrRunning = true
+        asrStatus = "Запуск Whisper (${activeModel.name})..."
+        val targetKey = asrCacheKey
+        val ref = activeReferer
+        val offline = offlineFilePath
+        val prefAudio = when (audioMode) {
+            "eng_dub" -> "en"
+            "eng_sub" -> "ja"
+            else -> null
+        }
+        scope.launch {
+            val res = if (offline != null) {
+                WhisperModelManager.transcribeLocalFile(context, offline) { st ->
+                    asrStatus = st
+                }.map { srt ->
+                    HlsMediaHelper.saveCachedAsr(context, targetKey, srt)
+                    AnimeApi.parseSrtOrVtt(srt)
+                }
+            } else {
+                HlsMediaHelper.transcribeHlsEpisode(
+                    context = context,
+                    hlsUrl = url,
+                    referer = ref,
+                    preferAudioLang = prefAudio,
+                    cacheKey = if (forceRefresh) null else targetKey,
+                ) { st ->
+                    asrStatus = st
+                }
+            }
+            asrRunning = false
+            res.onSuccess { cues ->
+                aiSubCues = cues
+                asrCompletedKey = targetKey
+                if (aiSubSelected) {
+                    subCues = cues
+                    subEnabled = true
+                }
+                asrStatus = "ИИ Whisper: ${cues.size} реплик"
+            }.onFailure { err ->
+                asrStatus = "Ошибка: ${err.message}"
+            }
+        }
+    }
+
+    // Automatically load/start AI Whisper subtitles when AI track is selected (including pre-selected)
+    LaunchedEffect(aiSubSelected, activeUrl, activeReferer, audioMode, currentEpNum, offlineFilePath) {
+        if (!aiSubSelected) return@LaunchedEffect
+        val url = activeUrl ?: return@LaunchedEffect
+        if (url.isBlank()) return@LaunchedEffect
+        if (asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty()) {
+            subCues = aiSubCues
+            subEnabled = true
+            return@LaunchedEffect
+        }
+        runWhisperAsr(forceRefresh = false)
+    }
 
     LaunchedEffect(activeUrl, activeReferer, audioMode) {
         val url = activeUrl ?: return@LaunchedEffect
@@ -750,6 +836,9 @@ fun WatchScreen(
                             }
                         }
                         streamNotice?.let { Text(it, color = pal.warning, fontSize = 12.sp) }
+                        if (asrRunning && asrStatus != null) {
+                            Text(asrStatus!!, color = pal.accent, fontSize = 12.sp)
+                        }
                         dlStatus?.let { Text(it, color = pal.success, fontSize = 12.sp) }
                     }
                 }
@@ -1074,77 +1163,113 @@ fun WatchScreen(
                 }
 
                 val activeModel = WhisperModelManager.activeDownloadedModel(context)
-                if (subTracks.isNotEmpty()) {
-                    HorizontalDivider(color = pal.border)
-                    Text("Дорожки субтитров", color = pal.muted, fontSize = 13.sp)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                HorizontalDivider(color = pal.border)
+                Text("Дорожки субтитров", color = pal.muted, fontSize = 13.sp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // AI Whisper subtitle track is ALWAYS selectable (even in advance before stream loads)
+                    val aiLabel = when {
+                        activeModel == null -> "ИИ Whisper (нет модели)"
+                        asrRunning -> "ИИ Whisper • ..."
+                        aiSubCues.isNotEmpty() -> "ИИ Whisper (${aiSubCues.size})"
+                        else -> "ИИ Whisper (${activeModel.name})"
+                    }
+                    Box(
+                        Modifier
+                            .clip(shape)
+                            .background(if (aiSubSelected) pal.accent else pal.surface2)
+                            .clickable {
+                                aiSubSelected = true
+                                selectedSubIdx = -1
+                                subEnabled = true
+                                if (aiSubCues.isNotEmpty()) {
+                                    subCues = aiSubCues
+                                } else {
+                                    runWhisperAsr(forceRefresh = false)
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        subTracks.forEachIndexed { idx, track ->
-                            val act = selectedSubIdx == idx
-                            Box(
-                                Modifier
-                                    .clip(shape)
-                                    .background(if (act) pal.accent else pal.surface2)
-                                    .clickable {
-                                        selectedSubIdx = idx
-                                        track.url?.let { u ->
-                                            scope.launch {
-                                                subCues = AniZoneApi.fetchSubtitlesWithReferer(u, activeReferer ?: AniZoneApi.REFERER)
-                                            }
+                        Text(aiLabel, color = if (aiSubSelected) pal.accentFg else pal.text, fontSize = 12.sp)
+                    }
+
+                    subTracks.forEachIndexed { idx, track ->
+                        val act = !aiSubSelected && selectedSubIdx == idx
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(if (act) pal.accent else pal.surface2)
+                                .clickable {
+                                    aiSubSelected = false
+                                    selectedSubIdx = idx
+                                    subEnabled = true
+                                    track.url?.let { u ->
+                                        scope.launch {
+                                            subCues = AniZoneApi.fetchSubtitlesWithReferer(u, activeReferer ?: AniZoneApi.REFERER)
                                         }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(track.label, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
-                            }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(track.label, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
                         }
                     }
                 }
 
-                HorizontalDivider(color = pal.border)
-                if (activeModel != null && activeUrl != null) {
-                    Button(
-                        onClick = {
-                            if (!asrRunning) {
-                                asrRunning = true
-                                asrStatus = "Запуск Whisper (${activeModel.name})..."
-                                scope.launch {
-                                    val res = if (offlineFilePath != null) {
-                                        WhisperModelManager.transcribeLocalFile(context, offlineFilePath) { st ->
-                                            asrStatus = st
-                                        }.map { AnimeApi.parseSrtOrVtt(it) }
-                                    } else {
-                                        HlsMediaHelper.transcribeHlsEpisode(context, activeUrl, activeReferer) { st ->
-                                            asrStatus = st
-                                        }
-                                    }
-                                    asrRunning = false
-                                    res.onSuccess { cues ->
-                                        subCues = cues
-                                        subEnabled = true
-                                        asrStatus = "Готово: ${cues.size} реплик"
-                                    }.onFailure { err ->
-                                        asrStatus = "Ошибка: ${err.message}"
-                                    }
-                                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Выбирать ИИ Whisper заранее", color = pal.text, fontSize = 13.sp)
+                        Text("Автоматически включать для всех серий", color = pal.muted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = settings.preferAiSubtitles,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings(settings.copy(preferAiSubtitles = enabled))
+                            if (enabled) {
+                                aiSubSelected = true
+                                selectedSubIdx = -1
+                                subEnabled = true
+                                runWhisperAsr(forceRefresh = false)
                             }
                         },
-                        enabled = !asrRunning,
-                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
-                        shape = shape,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            if (asrRunning) "Распознавание..." else "Распознать речь (${activeModel.name})",
-                            color = pal.accentFg,
-                        )
+                    )
+                }
+
+                HorizontalDivider(color = pal.border)
+                if (activeModel != null) {
+                    if (activeUrl != null) {
+                        Button(
+                            onClick = {
+                                aiSubSelected = true
+                                selectedSubIdx = -1
+                                subEnabled = true
+                                runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty())
+                            },
+                            enabled = !asrRunning,
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                            shape = shape,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                when {
+                                    asrRunning -> "Распознавание..."
+                                    aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
+                                    else -> "Распознать речь (${activeModel.name})"
+                                },
+                                color = pal.accentFg,
+                            )
+                        }
                     }
-                    asrStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                    asrStatus?.let { Text(it, color = if (it.startsWith("Ошибка")) pal.badRed else pal.muted, fontSize = 12.sp) }
                 } else {
                     Text(
-                        "Модель Whisper не скачана (выберите в Настройках)",
+                        "Модель Whisper не скачана (скачайте в Настройках → Whisper)",
                         color = pal.mutedDim,
                         fontSize = 12.sp,
                     )

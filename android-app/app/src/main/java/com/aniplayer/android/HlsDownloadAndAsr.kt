@@ -80,22 +80,53 @@ object HlsMediaHelper {
     }
 
     /**
-     * Downloads an HLS stream (handling master playlist & optional AES-128 segments) into a single local .ts file.
-     * Used both for offline episode saving and for local Whisper speech recognition.
+     * Downloads an HLS stream (handling master playlist, separate TYPE=AUDIO tracks,
+     * fMP4 EXT-X-MAP init segments, and AES-128 segments) into a local file.
      */
     suspend fun downloadHlsToTs(
         hlsUrl: String,
         referer: String?,
         destFile: File,
         preferLowestBandwidth: Boolean = false,
+        preferAudioLang: String? = null,
         onProgress: (Float) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             var playlistUrl = hlsUrl
             var text = String(fetchBytes(playlistUrl, referer), Charsets.UTF_8)
 
-            // If master playlist, pick best or lowest-bandwidth media variant
-            if (text.contains("#EXT-X-STREAM-INF")) {
+            // 1. If master playlist and we want audio (for Whisper ASR), prefer separate TYPE=AUDIO URI!
+            var pickedAudioOnly = false
+            if (preferLowestBandwidth && text.contains("#EXT-X-MEDIA:") && text.contains("TYPE=AUDIO")) {
+                data class AudioVariant(val uri: String, val lang: String, val name: String, val isDef: Boolean)
+                val audioList = mutableListOf<AudioVariant>()
+                val reUri = Regex("""URI="([^"]+)"""")
+                val reLang = Regex("""LANGUAGE="([^"]*)"""")
+                val reName = Regex("""NAME="([^"]*)"""")
+                val reDef = Regex("""DEFAULT=(YES|NO)""", RegexOption.IGNORE_CASE)
+                for (raw in text.lines()) {
+                    val l = raw.trim()
+                    if (l.startsWith("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO")) {
+                        val u = reUri.find(l)?.groupValues?.get(1) ?: continue
+                        val lang = reLang.find(l)?.groupValues?.get(1)?.lowercase().orEmpty()
+                        val name = reName.find(l)?.groupValues?.get(1)?.lowercase().orEmpty()
+                        val isDef = reDef.find(l)?.groupValues?.get(1)?.equals("YES", true) == true
+                        audioList.add(AudioVariant(resolveUrl(playlistUrl, u), lang, name, isDef))
+                    }
+                }
+                if (audioList.isNotEmpty()) {
+                    val want = preferAudioLang?.lowercase().orEmpty()
+                    val chosen = audioList.firstOrNull { a ->
+                        want.isNotEmpty() && (a.lang.startsWith(want) || a.name.contains(want))
+                    } ?: audioList.firstOrNull { it.isDef } ?: audioList.first()
+                    playlistUrl = chosen.uri
+                    text = String(fetchBytes(playlistUrl, referer), Charsets.UTF_8)
+                    pickedAudioOnly = true
+                }
+            }
+
+            // 2. Otherwise if master playlist, pick best or lowest-bandwidth media variant
+            if (!pickedAudioOnly && text.contains("#EXT-X-STREAM-INF")) {
                 val variants = mutableListOf<Pair<Long, String>>()
                 val lines = text.lines()
                 var i = 0
@@ -121,7 +152,8 @@ object HlsMediaHelper {
                 }
             }
 
-            // Parse segments and optional AES-128 key
+            // 3. Parse EXT-X-MAP (fMP4 init segment), segments, and optional AES-128 key
+            var initMapUrl: String? = null
             var currentKey: ByteArray? = null
             var currentIv: ByteArray? = null
             val segments = mutableListOf<Triple<String, ByteArray?, ByteArray?>>()
@@ -131,6 +163,11 @@ object HlsMediaHelper {
                 val line = rawLine.trim()
                 if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
                     seq = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                } else if (line.startsWith("#EXT-X-MAP:")) {
+                    val mapUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
+                    if (mapUri != null && initMapUrl == null) {
+                        initMapUrl = resolveUrl(playlistUrl, mapUri)
+                    }
                 } else if (line.startsWith("#EXT-X-KEY:") && line.contains("METHOD=AES-128")) {
                     val keyUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
                     if (keyUri != null) {
@@ -155,9 +192,19 @@ object HlsMediaHelper {
             }
 
             if (segments.isEmpty()) error("Сегменты HLS не найдены")
-            destFile.parentFile?.mkdirs()
-            val tmp = File(destFile.parentFile, "${destFile.name}.part")
+            // If fMP4 init map is present, use .mp4 extension so Android MediaExtractor parses fMP4 cleanly
+            val actualDest = if (initMapUrl != null && destFile.extension.equals("ts", true)) {
+                File(destFile.parentFile, "${destFile.nameWithoutExtension}.mp4")
+            } else {
+                destFile
+            }
+            actualDest.parentFile?.mkdirs()
+            val tmp = File(actualDest.parentFile, "${actualDest.name}.part")
             FileOutputStream(tmp).use { out ->
+                if (initMapUrl != null) {
+                    val initBytes = fetchBytes(initMapUrl, referer)
+                    if (initBytes.isNotEmpty()) out.write(initBytes)
+                }
                 segments.forEachIndexed { idx, (segUrl, key, iv) ->
                     var data = fetchBytes(segUrl, referer)
                     if (key != null && iv != null && data.isNotEmpty()) {
@@ -168,44 +215,81 @@ object HlsMediaHelper {
                     out.write(data)
                     onProgress(((idx + 1).toFloat() / segments.size.toFloat()).coerceIn(0f, 0.99f))
                 }
+                out.flush()
             }
-            if (destFile.exists()) destFile.delete()
-            tmp.renameTo(destFile)
+            if (actualDest.exists()) actualDest.delete()
+            if (!tmp.renameTo(actualDest)) {
+                tmp.copyTo(actualDest, overwrite = true)
+                tmp.delete()
+            }
             onProgress(1f)
-            destFile
+            actualDest
         }
     }
 
+    private fun asrCacheFile(context: Context, cacheKey: String): File {
+        val dir = File(context.cacheDir, "asr_srt_cache").apply { mkdirs() }
+        val safe = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(dir, "$safe.srt")
+    }
+
+    fun loadCachedAsr(context: Context, cacheKey: String): List<SubtitleCue>? {
+        val f = asrCacheFile(context, cacheKey)
+        if (!f.exists() || f.length() < 10L) return null
+        return runCatching {
+            val cues = AnimeApi.parseSrtOrVtt(f.readText())
+            cues.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    fun saveCachedAsr(context: Context, cacheKey: String, srt: String) {
+        if (srt.isBlank()) return
+        runCatching { asrCacheFile(context, cacheKey).writeText(srt) }
+    }
+
     /**
-     * Downloads lowest-bandwidth HLS audio of the current episode and transcribes it on-device via whisper.cpp.
+     * Downloads audio-only (or lowest-bandwidth) HLS stream of the current episode and transcribes it on-device via whisper.cpp.
      */
     suspend fun transcribeHlsEpisode(
         context: Context,
         hlsUrl: String,
         referer: String?,
+        preferAudioLang: String? = null,
+        cacheKey: String? = null,
         onStatus: (String) -> Unit,
     ): Result<List<SubtitleCue>> {
-        val tmpFile = File(context.cacheDir, "asr_ep_${hlsUrl.hashCode()}.ts")
+        if (cacheKey != null) {
+            loadCachedAsr(context, cacheKey)?.let { cached ->
+                onStatus("ИИ-субтитры загружены из кэша (${cached.size} реплик)")
+                return Result.success(cached)
+            }
+        }
+        val baseFile = File(context.cacheDir, "asr_ep_${hlsUrl.hashCode()}.ts")
+        var downloadedFile: File? = null
         return try {
             onStatus("Загрузка аудио серии...")
-            downloadHlsToTs(
+            val actual = downloadHlsToTs(
                 hlsUrl = hlsUrl,
                 referer = referer,
-                destFile = tmpFile,
+                destFile = baseFile,
                 preferLowestBandwidth = true,
+                preferAudioLang = preferAudioLang,
                 onProgress = { p -> onStatus("Загрузка аудио: ${(p * 100).toInt()}%") },
             ).getOrThrow()
+            downloadedFile = actual
 
             val srt = WhisperModelManager.transcribeLocalFile(
                 context = context,
-                mediaFilePath = tmpFile.absolutePath,
+                mediaFilePath = actual.absolutePath,
                 onStatus = onStatus,
             ).getOrThrow()
+            if (cacheKey != null) saveCachedAsr(context, cacheKey, srt)
             Result.success(AnimeApi.parseSrtOrVtt(srt))
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            tmpFile.delete()
+            downloadedFile?.delete()
+            baseFile.delete()
         }
     }
 }
