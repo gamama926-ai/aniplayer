@@ -138,7 +138,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
             WatchScreen(
                 pal = pal,
                 settings = settings,
-                onUpdateSettings = ::updateSettings,
+                onUpdateSettings = { updateSettings(it) },
                 release = launch.release,
                 initialEpisode = launch.episode,
                 initialPositionSec = launch.positionSec,
@@ -302,7 +302,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             releases = latest,
                             history = state.history,
                             onSearchClick = { searchOpen = true },
-                            onRetry = ::reloadHome,
+                            onRetry = { reloadHome() },
                             onOpenRelease = { rel -> openRelease(rel.id) },
                             onResumeHistory = { h ->
                                 h.anilibertyId?.let { id ->
@@ -347,7 +347,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         3 -> SettingsScreen(
                             pal = pal,
                             settings = settings,
-                            onUpdateSettings = ::updateSettings,
+                            onUpdateSettings = { updateSettings(it) },
                             syncState = state,
                             onSynced = { merged, _ ->
                                 state = merged
