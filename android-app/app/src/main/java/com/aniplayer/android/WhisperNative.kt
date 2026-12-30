@@ -14,10 +14,24 @@ object WhisperNative {
 
     external fun nativeInitContext(modelPath: String): Long
     external fun nativeFreeContext(ctxPtr: Long)
-    external fun nativeTranscribePcm(
+    external fun nativeTranscribeChunkBytes(
         ctxPtr: Long,
         samples: FloatArray,
+        offsetMs: Long,
+        startIndex: Int,
         lang: String,
         threads: Int,
-    ): String
+    ): ByteArray
+
+    fun transcribeChunk(
+        ctxPtr: Long,
+        samples: FloatArray,
+        offsetMs: Long,
+        startIndex: Int,
+        lang: String,
+        threads: Int,
+    ): String {
+        val bytes = nativeTranscribeChunkBytes(ctxPtr, samples, offsetMs, startIndex, lang, threads)
+        return if (bytes.isEmpty()) "" else String(bytes, Charsets.UTF_8)
+    }
 }

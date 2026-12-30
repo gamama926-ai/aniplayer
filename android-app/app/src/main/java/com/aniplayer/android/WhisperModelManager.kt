@@ -287,36 +287,95 @@ object WhisperModelManager {
 
     /**
      * Transcribes a local media file on-device using the active downloaded whisper.cpp GGML model.
+     * Streams 16kHz PCM16 via disk + 45s chunks so RAM stays minimal on ARM Android devices.
      */
     suspend fun transcribeLocalFile(
         context: Context,
         mediaFilePath: String,
         onStatus: (String) -> Unit,
+        onPartialSrt: ((String) -> Unit)? = null,
     ): Result<String> = withContext(Dispatchers.Default) {
+        val pcmFile = File(context.cacheDir, "asr_pcm_${mediaFilePath.hashCode()}_${System.currentTimeMillis()}.raw")
         runCatching {
             if (!WhisperNative.isLoaded) {
                 error("Нативный движок whisper_jni не загружен в сборке")
             }
             val spec = activeDownloadedModel(context)
                 ?: error("Сначала скачайте модель Whisper в Настройках")
+
             onStatus("Декодирование аудио...")
-            val pcm = AudioDecoder.decodeTo16kMono(mediaFilePath)
-            if (pcm.isEmpty()) error("Аудиодорожка не найдена")
+            val totalSamples = AudioDecoder.decodeTo16kMonoPcm16File(
+                filePath = mediaFilePath,
+                outPcmFile = pcmFile,
+                onProgress = { p -> onStatus("Декодирование аудио: ${(p * 100).toInt()}%") },
+            )
+            if (totalSamples <= 0L) error("Аудиодорожка не найдена")
 
             onStatus("Загрузка модели ${spec.name}...")
             val ctxPtr = WhisperNative.nativeInitContext(modelFile(context, spec).absolutePath)
             if (ctxPtr == 0L) error("Не удалось инициализировать модель ${spec.name}")
 
             try {
-                onStatus("Распознавание речи (${spec.name})...")
                 val lang = getAsrLang(context)
-                val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6)
-                val srt = WhisperNative.nativeTranscribePcm(ctxPtr, pcm, lang, threads)
-                if (srt.isBlank()) error("Речь не распознана")
-                srt
+                // Use performance cores without oversubscribing big.LITTLE ARM CPUs
+                val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+                val chunkSamples = AudioDecoder.TARGET_RATE * 45 // 45s per chunk (~2.8 MB float buffer)
+                val rawBuf = ByteArray(chunkSamples * 2)
+                val fullSrt = StringBuilder()
+                var processedSamples = 0L
+                var cueIdx = 1
+
+                pcmFile.inputStream().buffered(65_536).use { inp ->
+                    while (processedSamples < totalSamples && coroutineContext.isActive) {
+                        val toReadSamples = minOf(chunkSamples.toLong(), totalSamples - processedSamples).toInt()
+                        val toReadBytes = toReadSamples * 2
+                        var readBytes = 0
+                        while (readBytes < toReadBytes) {
+                            val r = inp.read(rawBuf, readBytes, toReadBytes - readBytes)
+                            if (r <= 0) break
+                            readBytes += r
+                        }
+                        val gotSamples = readBytes / 2
+                        if (gotSamples <= 0) break
+
+                        val pcmFloat = FloatArray(gotSamples)
+                        for (i in 0 until gotSamples) {
+                            val lo = rawBuf[i * 2].toInt() and 0xFF
+                            val hi = rawBuf[i * 2 + 1].toInt()
+                            val s16 = (hi shl 8) or lo
+                            pcmFloat[i] = s16 / 32768f
+                        }
+
+                        val offsetMs = (processedSamples * 1000L) / AudioDecoder.TARGET_RATE
+                        val pct = ((processedSamples.toFloat() / totalSamples.toFloat()) * 100f).toInt().coerceIn(0, 99)
+                        onStatus("Распознавание (${spec.name}): $pct%")
+
+                        val chunkSrt = WhisperNative.transcribeChunk(
+                            ctxPtr = ctxPtr,
+                            samples = pcmFloat,
+                            offsetMs = offsetMs,
+                            startIndex = cueIdx,
+                            lang = lang,
+                            threads = threads,
+                        )
+                        if (chunkSrt.isNotBlank()) {
+                            fullSrt.append(chunkSrt)
+                            cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
+                            onPartialSrt?.invoke(fullSrt.toString())
+                        }
+                        processedSamples += gotSamples
+                    }
+                }
+
+                if (!coroutineContext.isActive) error("Распознавание отменено")
+                val result = fullSrt.toString()
+                if (result.isBlank()) error("Речь не распознана")
+                result
             } finally {
                 WhisperNative.nativeFreeContext(ctxPtr)
             }
+        }.also {
+            runCatching { pcmFile.delete() }
         }
     }
 }

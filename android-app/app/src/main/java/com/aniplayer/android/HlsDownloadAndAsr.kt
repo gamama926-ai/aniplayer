@@ -256,6 +256,7 @@ object HlsMediaHelper {
         referer: String?,
         preferAudioLang: String? = null,
         cacheKey: String? = null,
+        onPartialCues: ((List<SubtitleCue>) -> Unit)? = null,
         onStatus: (String) -> Unit,
     ): Result<List<SubtitleCue>> {
         if (cacheKey != null) {
@@ -282,6 +283,9 @@ object HlsMediaHelper {
                 context = context,
                 mediaFilePath = actual.absolutePath,
                 onStatus = onStatus,
+                onPartialSrt = if (onPartialCues != null) { partial ->
+                    onPartialCues(AnimeApi.parseSrtOrVtt(partial))
+                } else null,
             ).getOrThrow()
             if (cacheKey != null) saveCachedAsr(context, cacheKey, srt)
             Result.success(AnimeApi.parseSrtOrVtt(srt))

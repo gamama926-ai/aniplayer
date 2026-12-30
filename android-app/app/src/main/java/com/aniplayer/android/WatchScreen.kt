@@ -237,10 +237,22 @@ fun WatchScreen(
             else -> null
         }
         scope.launch {
+            val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
+                if (partial.isNotEmpty() && asrCacheKey == targetKey) {
+                    aiSubCues = partial
+                    if (aiSubSelected) {
+                        subCues = partial
+                        subEnabled = true
+                    }
+                }
+            }
             val res = if (offline != null) {
-                WhisperModelManager.transcribeLocalFile(context, offline) { st ->
-                    asrStatus = st
-                }.map { srt ->
+                WhisperModelManager.transcribeLocalFile(
+                    context = context,
+                    mediaFilePath = offline,
+                    onStatus = { st -> asrStatus = st },
+                    onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
+                ).map { srt ->
                     HlsMediaHelper.saveCachedAsr(context, targetKey, srt)
                     AnimeApi.parseSrtOrVtt(srt)
                 }
@@ -251,6 +263,7 @@ fun WatchScreen(
                     referer = ref,
                     preferAudioLang = prefAudio,
                     cacheKey = if (forceRefresh) null else targetKey,
+                    onPartialCues = onPartial,
                 ) { st ->
                     asrStatus = st
                 }
