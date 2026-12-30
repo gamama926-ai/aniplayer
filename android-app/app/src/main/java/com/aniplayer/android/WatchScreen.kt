@@ -117,6 +117,8 @@ fun WatchScreen(
     var streamNotice by remember { mutableStateOf<String?>(null) }
     var asrRunning by remember { mutableStateOf(false) }
     var asrStatus by remember { mutableStateOf<String?>(null) }
+    var asrJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var loadedMediaUrl by remember { mutableStateOf<String?>(null) }
     var dlProgress by remember { mutableStateOf<Float?>(null) }
     var dlStatus by remember { mutableStateOf<String?>(null) }
     var currentPosSec by remember { mutableDoubleStateOf(initialPositionSec) }
@@ -157,9 +159,10 @@ fun WatchScreen(
     }
 
     // Resolve AniZone stream + subtitles when ENG Dub or Original is selected (with EngProxyApi fallback)
-    LaunchedEffect(release.id, currentEpNum, audioMode, offlineFilePath, settings.engProxyUrl) {
+    val needsEngStream = offlineFilePath == null && audioMode != "ru_dub"
+    LaunchedEffect(release.id, currentEpNum, needsEngStream, settings.engProxyUrl) {
         if (offlineFilePath != null) return@LaunchedEffect
-        if (audioMode == "ru_dub") {
+        if (!needsEngStream) {
             anizoneStream = null
             subTracks = emptyList()
             selectedSubIdx = -1
@@ -250,7 +253,11 @@ fun WatchScreen(
             asrStatus = "Ожидание потока серии для ИИ-субтитров..."
             return
         }
-        if (asrRunning) return
+        // Cancel any previous in-flight transcription immediately when switching dub/language/episode
+        asrJob?.cancel()
+        asrJob = null
+        asrRunning = false
+
         if (!forceRefresh) {
             val cached = HlsMediaHelper.loadCachedAsr(context, asrCacheKey)
             if (cached != null) {
@@ -258,12 +265,12 @@ fun WatchScreen(
                 subCues = cached
                 subEnabled = true
                 asrCompletedKey = asrCacheKey
-                asrStatus = "ИИ Whisper: ${cached.size} реплик (кэш)"
+                asrStatus = "ИИ Whisper ($asrLangBadge): ${cached.size} реплик (кэш)"
                 return
             }
         }
         asrRunning = true
-        asrStatus = "Запуск Whisper (${activeModel.name})..."
+        asrStatus = "Запуск Whisper (${activeModel.name}, $asrLangBadge)..."
         val targetKey = asrCacheKey
         val ref = activeReferer
         val offline = offlineFilePath
@@ -274,7 +281,7 @@ fun WatchScreen(
         }
         val expectedLang = effectiveAsrLang
         val translateToEn = settings.whisperTranslateToEn
-        scope.launch {
+        asrJob = scope.launch {
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
                 if (partial.isNotEmpty() && asrCacheKey == targetKey) {
                     aiSubCues = partial
@@ -290,7 +297,7 @@ fun WatchScreen(
                     mediaFilePath = offline,
                     langOverride = expectedLang,
                     translateToEn = translateToEn,
-                    onStatus = { st -> asrStatus = st },
+                    onStatus = { st -> if (asrCacheKey == targetKey) asrStatus = st },
                     onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
                 ).map { srt ->
                     HlsMediaHelper.saveCachedAsr(context, targetKey, srt)
@@ -307,9 +314,10 @@ fun WatchScreen(
                     cacheKey = if (forceRefresh) null else targetKey,
                     onPartialCues = onPartial,
                 ) { st ->
-                    asrStatus = st
+                    if (asrCacheKey == targetKey) asrStatus = st
                 }
             }
+            if (asrCacheKey != targetKey) return@launch
             asrRunning = false
             res.onSuccess { cues ->
                 aiSubCues = cues
@@ -318,16 +326,22 @@ fun WatchScreen(
                     subCues = cues
                     subEnabled = true
                 }
-                asrStatus = "ИИ Whisper: ${cues.size} реплик"
+                asrStatus = "ИИ Whisper ($asrLangBadge): ${cues.size} реплик"
             }.onFailure { err ->
-                asrStatus = "Ошибка: ${err.message}"
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    asrStatus = "Ошибка: ${err.message}"
+                }
             }
         }
     }
 
-    // Automatically load/start AI Whisper subtitles when AI track is selected (including pre-selected)
-    LaunchedEffect(aiSubSelected, activeUrl, activeReferer, audioMode, currentEpNum, offlineFilePath) {
-        if (!aiSubSelected) return@LaunchedEffect
+    // Automatically re-transcribe immediately whenever AI track, stream URL, dub mode, language, or translate flag changes
+    LaunchedEffect(aiSubSelected, activeUrl, activeReferer, asrCacheKey, offlineFilePath) {
+        if (!aiSubSelected) {
+            asrJob?.cancel()
+            asrRunning = false
+            return@LaunchedEffect
+        }
         val url = activeUrl ?: return@LaunchedEffect
         if (url.isBlank()) return@LaunchedEffect
         if (asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty()) {
@@ -335,11 +349,34 @@ fun WatchScreen(
             subEnabled = true
             return@LaunchedEffect
         }
+        subCues = emptyList()
         runWhisperAsr(forceRefresh = false)
     }
 
-    LaunchedEffect(activeUrl, activeReferer, audioMode) {
-        val url = activeUrl ?: return@LaunchedEffect
+    // Instant audio track switch when toggling ENG Dub <-> Original on the SAME multi-audio stream!
+    LaunchedEffect(audioMode, loadedMediaUrl) {
+        if (loadedMediaUrl == null) return@LaunchedEffect
+        if (audioMode == "eng_dub") {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguages("en", "eng")
+                .build()
+            player.playWhenReady = true
+        } else if (audioMode == "eng_sub") {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguages("ja", "jpn", "jp")
+                .build()
+            player.playWhenReady = true
+        }
+    }
+
+    LaunchedEffect(activeUrl, activeReferer) {
+        val url = activeUrl
+        if (url == null) {
+            // Pause old audio immediately while resolving the newly selected dub source
+            player.pause()
+            return@LaunchedEffect
+        }
+        if (url == loadedMediaUrl) return@LaunchedEffect
         val keepPos = if (appliedInitialSeek) {
             player.currentPosition.coerceAtLeast(0L)
         } else if (currentEpNum == initialEpisode) {
@@ -348,6 +385,7 @@ fun WatchScreen(
             0L
         }
         appliedInitialSeek = true
+        loadedMediaUrl = url
 
         if (activeReferer != null) {
             val factory = DefaultHttpDataSource.Factory()
@@ -355,9 +393,9 @@ fun WatchScreen(
             val mediaSource = HlsMediaSource.Factory(factory)
                 .createMediaSource(MediaItem.fromUri(url))
             player.setMediaSource(mediaSource)
-            val prefLang = if (audioMode == "eng_dub") "en" else "ja"
+            val prefLangs = if (audioMode == "eng_dub") arrayOf("en", "eng") else arrayOf("ja", "jpn", "jp")
             player.trackSelectionParameters = TrackSelectionParameters.Builder(context)
-                .setPreferredAudioLanguage(prefLang)
+                .setPreferredAudioLanguages(*prefLangs)
                 .build()
         } else {
             val item = if (offlineFilePath != null) {
@@ -436,6 +474,7 @@ fun WatchScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            asrJob?.cancel()
             if (currentEp != null) {
                 onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
             }
