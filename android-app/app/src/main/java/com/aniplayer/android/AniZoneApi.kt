@@ -14,6 +14,7 @@ data class AniZoneStream(
     val masterUrl: String,
     val referer: String,
     val subtitles: List<SubTrack>,
+    val hasEngAudio: Boolean = true,
 )
 
 object AniZoneApi {

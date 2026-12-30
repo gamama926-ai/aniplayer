@@ -75,6 +75,8 @@ fun WatchScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val isInPip = remember(config, activity) { activity?.isInPictureInPictureMode == true }
     val scope = rememberCoroutineScope()
 
     var currentEpNum by remember(release.id) { mutableIntStateOf(initialEpisode.coerceAtLeast(1)) }
@@ -127,6 +129,7 @@ fun WatchScreen(
     var preloadedNextEp by remember(release.id) { mutableStateOf<Pair<Int, AniZoneStream>?>(null) }
     var preloadingNextNum by remember(release.id) { mutableIntStateOf(-1) }
     var streamViaProxy by remember { mutableStateOf(false) }
+    var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var gestureHud by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(gestureHud) {
         if (gestureHud != null) {
@@ -247,7 +250,11 @@ fun WatchScreen(
             anizoneStream = st
             streamViaProxy = usedProxy
             subTracks = st.subtitles
-            streamNotice = null
+            streamNotice = if (audioMode == "eng_dub" && !st.hasEngAudio) {
+                "У этого тайтла нет ENG Dub — включён Оригинал"
+            } else {
+                null
+            }
             if (!aiSubSelected) {
                 val defIdx = st.subtitles.indexOfFirst {
                     it.lang.startsWith("en", true) || it.label.contains("eng", true)
@@ -438,6 +445,7 @@ fun WatchScreen(
         }
         appliedInitialSeek = true
         loadedMediaUrl = url
+        playerErrorMsg = null
 
         if (activeReferer != null) {
             val origin = activeReferer.trimEnd('/')
@@ -518,16 +526,23 @@ fun WatchScreen(
         }
     }
 
-    // Auto-next episode on playback end
+    // Auto-next episode on playback end + surface playback errors visibly instead of silent black screen
     DisposableEffect(player, settings.autoNext, release, currentEpNum) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED && settings.autoNext) {
+                if (playbackState == Player.STATE_READY) {
+                    playerErrorMsg = null
+                } else if (playbackState == Player.STATE_ENDED && settings.autoNext) {
                     val nextEp = release.episodes.find { it.number == currentEpNum + 1 }
                     if (nextEp != null) {
                         currentEpNum = nextEp.number
                     }
                 }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val causeMsg = error.cause?.message ?: error.errorCodeName
+                playerErrorMsg = "Ошибка воспроизведения: $causeMsg"
             }
         }
         player.addListener(listener)
@@ -594,8 +609,9 @@ fun WatchScreen(
             .fillMaxSize()
             .background(pal.bg)
     ) {
-        // Top bar (hidden in fullscreen, padded below status bar in portrait)
-        if (!isFullscreen) {
+        // Top bar (hidden in fullscreen and Picture-in-Picture, padded below status bar in portrait)
+        val hideChrome = isFullscreen || isInPip
+        if (!hideChrome) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -643,7 +659,7 @@ fun WatchScreen(
 
         // Video player container + clickable subtitle overlay + OP/ED skip + fullscreen button
         Box(
-            modifier = if (isFullscreen) {
+            modifier = if (hideChrome) {
                 Modifier.fillMaxSize().background(Color.Black)
             } else {
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
@@ -729,8 +745,8 @@ fun WatchScreen(
                 }
             }
 
-            // Top-right video overlay buttons: Picture-in-Picture + Fullscreen
-            Row(
+            // Top-right video overlay buttons: Picture-in-Picture + Fullscreen (hidden in PiP)
+            if (!isInPip) Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(8.dp),
@@ -1173,6 +1189,27 @@ fun WatchScreen(
                                 }
                             }
                         }
+                        playerErrorMsg?.let { errTxt ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(pal.badRed.copy(alpha = 0.14f))
+                                    .border(1.dp, pal.badRed.copy(alpha = 0.4f), shape)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(errTxt, color = pal.badRed, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    playerErrorMsg = null
+                                    player.prepare()
+                                    player.playWhenReady = true
+                                }) {
+                                    Text("Повтор", color = pal.accent, fontSize = 12.sp)
+                                }
+                            }
+                        }
                         streamNotice?.let { Text(it, color = pal.warning, fontSize = 12.sp) }
                         val liveAsr = asrStatus
                         if (asrRunning && liveAsr != null) {
@@ -1400,11 +1437,15 @@ fun WatchScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("Качество видео", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                val quals = currentEp?.availableQualities().orEmpty()
+                val quals = if (audioMode == "ru_dub") {
+                    currentEp?.availableQualities()?.map { it.first }.orEmpty()
+                } else {
+                    listOf(1080, 720, 480)
+                }
                 if (quals.isEmpty()) {
                     Text("Для этой серии доступно только авто-качество", color = pal.muted, fontSize = 13.sp)
                 } else {
-                    quals.forEach { (q, _) ->
+                    quals.forEach { q ->
                         val active = selectedQuality == q
                         Row(
                             Modifier
@@ -1413,6 +1454,11 @@ fun WatchScreen(
                                 .background(if (active) pal.accent else pal.surface2)
                                 .clickable {
                                     selectedQuality = q
+                                    if (audioMode != "ru_dub") {
+                                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                            .setMaxVideoSize(Int.MAX_VALUE, q)
+                                            .build()
+                                    }
                                     showQualitySheet = false
                                 }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),

@@ -87,46 +87,113 @@ object KaaDirectApi {
         if (q.isEmpty()) return emptyList()
         return runCatching {
             val escaped = q.replace("\\", "\\\\").replace("\"", "\\\"")
-            val gql = """{"query":"query { Media(search: \"$escaped\", type: ANIME) { title { english romaji } } }"}"""
+            val gql = """{"query":"query { Media(search: \"$escaped\", type: ANIME) { title { english romaji } synonyms } }"}"""
             val req = Request.Builder()
                 .url("https://graphql.anilist.co")
                 .post(gql.toRequestBody("application/json".toMediaType()))
                 .build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
-                val t = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject["data"]
-                    ?.jsonObject?.get("Media")?.jsonObject?.get("title")?.jsonObject ?: return@use emptyList()
-                listOfNotNull(
-                    t["english"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
-                    t["romaji"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
-                )
+                val media = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject["data"]
+                    ?.jsonObject?.get("Media")?.jsonObject ?: return@use emptyList()
+                val t = media["title"]?.jsonObject
+                buildList {
+                    t?.get("english")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    t?.get("romaji")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    media["synonyms"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        ?.filter { it.length >= 4 && it.none { c -> c > '\u007F' } }
+                        ?.take(2)
+                        ?.forEach { add(it) }
+                }
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun resolveShikimoriEnTitle(titleRu: String): String? {
+        val q = titleRu.trim()
+        if (q.isEmpty()) return null
+        return runCatching {
+            val enc = java.net.URLEncoder.encode(q, "UTF-8")
+            val req = Request.Builder()
+                .url("https://shikimori.io/api/animes?search=$enc&limit=3")
+                .header("User-Agent", "AniPlayerMobile/1.0")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
+                arr.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
     }
 
     private fun norm(s: String): String =
         s.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
 
-    private fun buildQueries(titleEn: String, titleRu: String): List<String> {
+    private fun expandQueryVariants(rawTitles: List<String>): List<String> {
         val out = LinkedHashSet<String>()
-        fun addVariants(raw: String) {
+        for (raw in rawTitles) {
             val clean = raw.replace(Regex("[^A-Za-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
-            if (clean.length < 3) return
+            if (clean.length < 3) continue
             out.add(clean)
             val beforeColon = raw.substringBefore(':').replace(Regex("[^A-Za-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
             if (beforeColon.length >= 3) out.add(beforeColon)
             val words = clean.split(" ").filter { it.isNotBlank() }
+            if (words.size > 4) out.add(words.take(4).joinToString(" "))
             if (words.size > 3) out.add(words.take(3).joinToString(" "))
             if (words.size > 2) out.add(words.take(2).joinToString(" "))
         }
-        addVariants(titleEn)
-        if (out.isEmpty()) {
-            // titleEn was Cyrillic or blank — resolve EN/Romaji via AniList
-            for (t in resolveAniListTitles(titleRu.ifBlank { titleEn })) {
-                addVariants(t)
+        return out.toList()
+    }
+
+    private fun scoreCandidates(
+        all: Collection<KaaCandidate>,
+        knownTitles: Collection<String>,
+        titleRu: String,
+        year: Int?,
+        wantDub: Boolean,
+    ): Pair<KaaCandidate, Int>? {
+        if (all.isEmpty()) return null
+        val normTargets = knownTitles.map { norm(it) }.filter { it.isNotEmpty() }
+        val wantOva = normTargets.any { it.contains("ova") || it.contains("special") } ||
+            titleRu.lowercase().contains("ova")
+
+        var best: KaaCandidate? = null
+        var bestScore = Int.MIN_VALUE
+        for (c in all) {
+            val nEn = norm(c.titleEn)
+            val nJp = norm(c.title)
+            var bestTextScore = 0
+            for (t in normTargets) {
+                val s = when {
+                    nEn == t || nJp == t -> 120
+                    nEn.contains(t) || t.contains(nEn) -> 80
+                    nJp.contains(t) || t.contains(nJp) -> 75
+                    else -> {
+                        val tw = t.split(" ").filter { it.length > 2 }.toSet()
+                        val cw = (nEn + " " + nJp).split(" ").filter { it.length > 2 }.toSet()
+                        tw.intersect(cw).size * 15
+                    }
+                }
+                if (s > bestTextScore) bestTextScore = s
+            }
+            var score = bestTextScore
+            if (year != null && c.year != null) {
+                val diff = kotlin.math.abs(year - c.year)
+                score += when (diff) {
+                    0 -> 45
+                    1 -> 10
+                    else -> -25
+                }
+            }
+            val cIsOva = c.type.equals("ova", true) || c.type.equals("special", true) || nEn.contains("ova")
+            if (cIsOva != wantOva) score -= 40
+            if (wantDub && c.locales.any { it.startsWith("en", true) }) score += 20
+            if (score > bestScore) {
+                bestScore = score
+                best = c
             }
         }
-        return out.take(4)
+        return best?.let { it to bestScore }
     }
 
     private fun pickBestSlug(
@@ -135,37 +202,34 @@ object KaaDirectApi {
         year: Int?,
         wantDub: Boolean,
     ): String? {
-        val queries = buildQueries(titleEn, titleRu)
-        if (queries.isEmpty()) return null
-        val targetNorm = norm(titleEn.ifBlank { queries.first() })
-        val all = LinkedHashMap<String, KaaCandidate>()
-        for (q in queries) {
-            val hits = fsearchRaw(q)
-            for (h in hits) all.putIfAbsent(h.slug, h)
-            if (all.size >= 6) break
-        }
-        if (all.isEmpty()) return null
+        val knownTitles = LinkedHashSet<String>()
+        if (titleEn.isNotBlank()) knownTitles.add(titleEn)
 
-        return all.values.maxByOrNull { c ->
-            val nEn = norm(c.titleEn)
-            val nJp = norm(c.title)
-            var score = when {
-                nEn == targetNorm || nJp == targetNorm -> 100
-                nEn.contains(targetNorm) || targetNorm.contains(nEn) -> 75
-                nJp.contains(targetNorm) || targetNorm.contains(nJp) -> 70
-                else -> {
-                    val tWords = targetNorm.split(" ").filter { it.length > 2 }.toSet()
-                    val cWords = (nEn + " " + nJp).split(" ").filter { it.length > 2 }.toSet()
-                    tWords.intersect(cWords).size * 15
+        val all = LinkedHashMap<String, KaaCandidate>()
+        fun searchBatch(queries: List<String>) {
+            for (q in queries.take(4)) {
+                val hits = fsearchRaw(q)
+                for (h in hits) all.putIfAbsent(h.slug, h)
+                if (all.size >= 10) break
+            }
+        }
+
+        // 1. Try direct titleEn variants first (fast path)
+        searchBatch(expandQueryVariants(listOf(titleEn)))
+        val firstPick = scoreCandidates(all.values, knownTitles, titleRu, year, wantDub)
+
+        // 2. If nothing found OR match is weak (e.g. wrong season or shorthand like "OreGairu 2"),
+        //    resolve official English & Romaji titles via AniList (and Shikimori fallback for Russian titles!)
+        if (firstPick == null || firstPick.second < 95) {
+            val alTitles = resolveAniListTitles(titleEn.ifBlank { titleRu })
+                .ifEmpty {
+                    val shikiEn = resolveShikimoriEnTitle(titleRu)
+                    if (shikiEn != null) listOf(shikiEn) + resolveAniListTitles(shikiEn) else emptyList()
                 }
-            }
-            if (year != null && c.year != null) {
-                val diff = kotlin.math.abs(year - c.year)
-                if (diff == 0) score += 20 else if (diff == 1) score += 5 else score -= 15
-            }
-            if (wantDub && c.locales.any { it.startsWith("en", true) }) score += 15
-            score
-        }?.slug
+            knownTitles.addAll(alTitles)
+            searchBatch(expandQueryVariants(alTitles))
+        }
+        return scoreCandidates(all.values, knownTitles, titleRu, year, wantDub)?.first?.slug
     }
 
     private fun getJson(url: String): JsonObject? = runCatching {
@@ -180,17 +244,19 @@ object KaaDirectApi {
         }
     }.getOrNull()
 
-    private fun isPlayableM3u8(url: String): Boolean = runCatching {
+    private fun fetchM3u8Head(url: String): String? = runCatching {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", UA)
             .header("Referer", REFERER)
+            .header("Origin", REFERER.trimEnd('/'))
             .build()
         http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use false
-            resp.body?.string()?.take(64)?.trimStart()?.startsWith("#EXTM3U") == true
+            if (!resp.isSuccessful) return@use null
+            val body = resp.body?.string().orEmpty()
+            if (body.trimStart().startsWith("#EXTM3U")) body else null
         }
-    }.getOrDefault(false)
+    }.getOrNull()
 
     suspend fun getStream(
         titleEn: String,
@@ -210,15 +276,15 @@ object KaaDirectApi {
                     ?: error("Фильм не найден на KAA")
             } else {
                 val epPage = getJson("$BASE/api/show/$slug/episodes?ep=$episode&lang=ja-JP")
+                    ?: getJson("$BASE/api/show/$slug/episodes?ep=$episode&lang=en-US")
                     ?: error("Список серий KAA недоступен")
                 val arr = epPage["result"]?.jsonArray ?: JsonArray(emptyList())
                 val found = arr.firstOrNull { el ->
                     el.jsonObject["episode_number"]?.jsonPrimitive?.intOrNull == episode
-                } ?: arr.firstOrNull()
+                }
                 val epSlug = found?.jsonObject?.get("slug")?.jsonPrimitive?.contentOrNull
                     ?: error("Серия $episode не найдена на KAA")
-                val epNum = found.jsonObject["episode_number"]?.jsonPrimitive?.intOrNull ?: episode
-                "ep-$epNum-$epSlug"
+                "ep-$episode-$epSlug"
             }
 
             val epData = getJson("$BASE/api/show/$slug/episode/$fullEpSlug")
@@ -229,13 +295,16 @@ object KaaDirectApi {
                 val src = el.jsonObject["src"]?.jsonPrimitive?.contentOrNull ?: continue
                 val id = Regex("""[?&]id=([^&]+)""").find(src)?.groupValues?.get(1) ?: continue
                 val m3u8 = "$HLS_BASE/$id/master.m3u8"
-                if (isPlayableM3u8(m3u8)) {
-                    return@runCatching AniZoneStream(
-                        masterUrl = m3u8,
-                        referer = REFERER,
-                        subtitles = emptyList(),
-                    )
-                }
+                val manifest = fetchM3u8Head(m3u8) ?: continue
+                val hasEng = manifest.contains("LANGUAGE=\"eng\"", ignoreCase = true) ||
+                    manifest.contains("LANGUAGE=\"en\"", ignoreCase = true) ||
+                    manifest.contains("NAME=\"English\"", ignoreCase = true)
+                return@runCatching AniZoneStream(
+                    masterUrl = m3u8,
+                    referer = REFERER,
+                    subtitles = emptyList(),
+                    hasEngAudio = hasEng,
+                )
             }
             error("Не удалось получить рабочий HLS с KAA для серии $episode")
         }

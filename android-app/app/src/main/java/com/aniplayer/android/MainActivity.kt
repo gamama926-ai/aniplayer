@@ -163,8 +163,15 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     MaterialTheme(colorScheme = colorScheme) {
         val launch = watchLaunch
         if (launch != null) {
-            val animeKey = "anilib:${launch.release.id}"
-            val curBm = state.bookmarks.find { it.key == animeKey || it.anilibertyId == launch.release.id }?.status
+            val animeKey = if (launch.release.id > 0L) {
+                "anilib:${launch.release.id}"
+            } else {
+                "ext:${launch.release.titleEn.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+            }
+            val validLibId = launch.release.id.takeIf { it > 0L }
+            val curBm = state.bookmarks.find {
+                it.key == animeKey || (validLibId != null && it.anilibertyId == validLibId)
+            }?.status
             WatchScreen(
                 pal = pal,
                 settings = settings,
@@ -177,14 +184,16 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                 currentBookmarkStatus = curBm,
                 onSetBookmark = { newStatus ->
                     val now = System.currentTimeMillis()
-                    val rest = state.bookmarks.filterNot { it.key == animeKey || it.anilibertyId == launch.release.id }
+                    val rest = state.bookmarks.filterNot {
+                        it.key == animeKey || (validLibId != null && it.anilibertyId == validLibId)
+                    }
                     val nextList = if (newStatus == null) {
                         rest
                     } else {
                         listOf(
                             BookmarkItem(
                                 key = animeKey,
-                                anilibertyId = launch.release.id,
+                                anilibertyId = validLibId,
                                 titleRu = launch.release.titleRu,
                                 titleEn = launch.release.titleEn,
                                 title = launch.release.titleRu,
@@ -203,7 +212,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                     val now = System.currentTimeMillis()
                     val item = HistoryItem(
                         key = animeKey,
-                        anilibertyId = launch.release.id,
+                        anilibertyId = validLibId,
                         titleRu = launch.release.titleRu,
                         titleEn = launch.release.titleEn,
                         title = launch.release.titleRu,
@@ -214,7 +223,9 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         duration = durSec,
                         updatedAt = now,
                     )
-                    val nextHist = listOf(item) + state.history.filterNot { it.key == animeKey || it.anilibertyId == launch.release.id }
+                    val nextHist = listOf(item) + state.history.filterNot {
+                        it.key == animeKey || (validLibId != null && it.anilibertyId == validLibId)
+                    }
                     state = state.copy(history = nextHist.take(200))
                     LanSyncManager.saveLocalState(context, state)
                 },
