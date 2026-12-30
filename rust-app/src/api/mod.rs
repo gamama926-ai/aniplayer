@@ -2,6 +2,7 @@ pub mod aniliberty;
 pub mod anilist;
 pub mod anizone;
 pub mod catalog;
+pub mod eng_proxy;
 pub mod kitsu;
 pub mod shikimori;
 pub mod sync;

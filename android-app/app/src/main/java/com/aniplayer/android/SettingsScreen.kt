@@ -224,6 +224,24 @@ fun SettingsScreen(
                                     valueRange = 14f..30f,
                                 )
                             }
+
+                            HorizontalDivider(color = pal.border)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Резервный ENG Dub прокси (Anivexa API)", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(
+                                    "Используется автоматически, если тайтл не найден на AniZone (например http://10.0.2.2:4044 или http://192.168.x.x:4044)",
+                                    color = pal.muted,
+                                    fontSize = 12.sp,
+                                )
+                                OutlinedTextField(
+                                    value = settings.engProxyUrl,
+                                    onValueChange = { onUpdateSettings(settings.copy(engProxyUrl = it)) },
+                                    placeholder = { Text("http://192.168.1.x:4044") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }

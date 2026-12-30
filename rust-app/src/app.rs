@@ -1498,7 +1498,28 @@ impl AniPlayerApp {
             return;
         }
 
+        let anilist_id = anime.meta.anilist_id;
+        let want_dub = self.mode == AudioMode::EngDub;
+        let ep_num = self.current_ep.max(1);
+
         let Some(slug) = anime.anizone_slug.clone() else {
+            if let (Some(al_id), Some(proxy_url)) = (anilist_id, crate::api::eng_proxy::configured_proxy_url()) {
+                let tx = self.tx.clone();
+                let ctx_c = ctx.clone();
+                let mode = self.mode;
+                self.notice = Some("AniZone не найден — поиск через ENG-прокси...".to_string());
+                self.rt.spawn(async move {
+                    let stream = crate::api::eng_proxy::get_stream(&proxy_url, al_id, ep_num, want_dub).await;
+                    let _ = tx.send(AppEvent::EngStreamLoaded {
+                        gen,
+                        stream,
+                        mode,
+                        resume_sec,
+                    });
+                    ctx_c.request_repaint();
+                });
+                return;
+            }
             self.player.stop();
             self.notice =
                 Some("Английский источник AniZone не найден для этого аниме.".to_string());
@@ -1537,8 +1558,16 @@ impl AniPlayerApp {
 
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
+        let ep_for_proxy = ep.number;
         self.rt.spawn(async move {
-            let stream = anizone::get_stream(&slug, &ep_slug).await;
+            let mut stream = anizone::get_stream(&slug, &ep_slug).await;
+            if stream.is_err() {
+                if let (Some(al_id), Some(proxy_url)) = (anilist_id, crate::api::eng_proxy::configured_proxy_url()) {
+                    if let Ok(fallback) = crate::api::eng_proxy::get_stream(&proxy_url, al_id, ep_for_proxy, want_dub).await {
+                        stream = Ok(fallback);
+                    }
+                }
+            }
             let _ = tx.send(AppEvent::EngStreamLoaded {
                 gen,
                 stream,

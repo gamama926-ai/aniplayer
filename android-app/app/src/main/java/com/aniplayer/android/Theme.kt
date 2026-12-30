@@ -141,6 +141,7 @@ data class MobileSettings(
     val subOffsetMs: Long = 0L,
     val anilistToken: String = "",
     val shikimoriToken: String = "",
+    val engProxyUrl: String = "",
 )
 
 object SettingsStore {
@@ -159,6 +160,7 @@ object SettingsStore {
             subOffsetMs = p.getLong("sub_offset_ms", 0L),
             anilistToken = p.getString("anilist_token", "") ?: "",
             shikimoriToken = p.getString("shikimori_token", "") ?: "",
+            engProxyUrl = p.getString("eng_proxy_url", "") ?: "",
         )
     }
 
@@ -174,6 +176,7 @@ object SettingsStore {
             .putLong("sub_offset_ms", s.subOffsetMs)
             .putString("anilist_token", s.anilistToken)
             .putString("shikimori_token", s.shikimoriToken)
+            .putString("eng_proxy_url", s.engProxyUrl)
             .apply()
     }
 }

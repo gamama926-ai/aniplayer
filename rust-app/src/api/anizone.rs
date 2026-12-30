@@ -92,7 +92,7 @@ fn extract_json_call<T: DeserializeOwned>(html: &str, re: &Regex) -> Option<T> {
     decode_js_single_quoted_json(caps.get(1)?.as_str())
 }
 
-fn parse_master_audio_and_qualities(m3u8: &str) -> (Vec<AudioTrack>, Vec<u32>) {
+pub(crate) fn parse_master_audio_and_qualities(m3u8: &str) -> (Vec<AudioTrack>, Vec<u32>) {
     static RE_NAME: OnceLock<Regex> = OnceLock::new();
     static RE_LANG: OnceLock<Regex> = OnceLock::new();
     static RE_DEF: OnceLock<Regex> = OnceLock::new();

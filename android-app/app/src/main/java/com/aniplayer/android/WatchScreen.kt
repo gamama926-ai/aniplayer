@@ -155,8 +155,8 @@ fun WatchScreen(
         }
     }
 
-    // Resolve AniZone stream + subtitles when ENG Dub or Original is selected
-    LaunchedEffect(release.id, currentEpNum, audioMode, offlineFilePath) {
+    // Resolve AniZone stream + subtitles when ENG Dub or Original is selected (with EngProxyApi fallback)
+    LaunchedEffect(release.id, currentEpNum, audioMode, offlineFilePath, settings.engProxyUrl) {
         if (offlineFilePath != null) return@LaunchedEffect
         if (audioMode == "ru_dub") {
             anizoneStream = null
@@ -167,12 +167,28 @@ fun WatchScreen(
         }
         streamNotice = "Поиск потока AniZone..."
         val slug = anizoneSlug ?: AniZoneApi.findSlug(release.titleEn, release.titleRu).also { anizoneSlug = it }
-        if (slug == null) {
-            anizoneStream = null
-            streamNotice = "Аниме не найдено на AniZone"
-            return@LaunchedEffect
+        val azRes = if (slug != null) {
+            AniZoneApi.getStream(slug, currentEpNum)
+        } else {
+            Result.failure(IllegalStateException("Аниме не найдено на AniZone"))
         }
-        AniZoneApi.getStream(slug, currentEpNum).onSuccess { st ->
+
+        val finalRes = if (azRes.isSuccess) {
+            azRes
+        } else if (settings.engProxyUrl.isNotBlank()) {
+            streamNotice = "AniZone недоступен — поиск через ENG-прокси..."
+            EngProxyApi.getStream(
+                proxyBaseUrl = settings.engProxyUrl,
+                titleEn = release.titleEn,
+                titleRu = release.titleRu,
+                episode = currentEpNum,
+                wantDub = audioMode == "eng_dub",
+            )
+        } else {
+            azRes
+        }
+
+        finalRes.onSuccess { st ->
             anizoneStream = st
             subTracks = st.subtitles
             streamNotice = null
@@ -183,7 +199,7 @@ fun WatchScreen(
                 selectedSubIdx = defIdx
                 if (defIdx >= 0) {
                     st.subtitles[defIdx].url?.let { u ->
-                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer)
+                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
                     }
                 }
             }
