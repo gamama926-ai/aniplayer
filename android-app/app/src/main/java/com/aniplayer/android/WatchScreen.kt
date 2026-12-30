@@ -250,7 +250,12 @@ fun WatchScreen(
         val prefAudio = when (audioMode) {
             "eng_dub" -> "en"
             "eng_sub" -> "ja"
-            else -> null
+            else -> "ru"
+        }
+        val expectedLang = when (audioMode) {
+            "eng_dub" -> "en"
+            "eng_sub" -> "ja"
+            else -> "ru"
         }
         scope.launch {
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
@@ -266,6 +271,7 @@ fun WatchScreen(
                 WhisperModelManager.transcribeLocalFile(
                     context = context,
                     mediaFilePath = offline,
+                    langOverride = expectedLang,
                     onStatus = { st -> asrStatus = st },
                     onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
                 ).map { srt ->
@@ -278,6 +284,7 @@ fun WatchScreen(
                     hlsUrl = url,
                     referer = ref,
                     preferAudioLang = prefAudio,
+                    langOverride = expectedLang,
                     cacheKey = if (forceRefresh) null else targetKey,
                     onPartialCues = onPartial,
                 ) { st ->

@@ -20,6 +20,7 @@ object WhisperNative {
         offsetMs: Long,
         startIndex: Int,
         lang: String,
+        translateToEn: Boolean,
         threads: Int,
     ): ByteArray
 
@@ -29,9 +30,10 @@ object WhisperNative {
         offsetMs: Long,
         startIndex: Int,
         lang: String,
+        translateToEn: Boolean = false,
         threads: Int,
     ): String {
-        val bytes = nativeTranscribeChunkBytes(ctxPtr, samples, offsetMs, startIndex, lang, threads)
+        val bytes = nativeTranscribeChunkBytes(ctxPtr, samples, offsetMs, startIndex, lang, translateToEn, threads)
         return if (bytes.isEmpty()) "" else String(bytes, Charsets.UTF_8)
     }
 }

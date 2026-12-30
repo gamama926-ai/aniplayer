@@ -286,6 +286,8 @@ object WhisperModelManager {
     suspend fun transcribeLocalFile(
         context: Context,
         mediaFilePath: String,
+        langOverride: String? = null,
+        translateToEn: Boolean = false,
         onStatus: (String) -> Unit,
         onPartialSrt: ((String) -> Unit)? = null,
     ): Result<String> = withContext(Dispatchers.Default) {
@@ -310,7 +312,12 @@ object WhisperModelManager {
             if (ctxPtr == 0L) error("Не удалось инициализировать модель ${spec.name}")
 
             try {
-                val lang = getAsrLang(context)
+                val configuredLang = getAsrLang(context)
+                val lang = if (configuredLang == "auto" && !langOverride.isNullOrBlank()) {
+                    langOverride
+                } else {
+                    configuredLang
+                }
                 // Use performance cores without oversubscribing big.LITTLE ARM CPUs
                 val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
                 val chunkSamples = AudioDecoder.TARGET_RATE * 45 // 45s per chunk (~2.8 MB float buffer)
@@ -350,6 +357,7 @@ object WhisperModelManager {
                             offsetMs = offsetMs,
                             startIndex = cueIdx,
                             lang = lang,
+                            translateToEn = translateToEn,
                             threads = threads,
                         )
                         if (chunkSrt.isNotBlank()) {

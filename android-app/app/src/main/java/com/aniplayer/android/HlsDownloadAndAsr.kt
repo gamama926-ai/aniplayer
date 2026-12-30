@@ -123,7 +123,12 @@ object HlsMediaHelper {
                 if (audioList.isNotEmpty()) {
                     val want = preferAudioLang?.lowercase().orEmpty()
                     val chosen = audioList.firstOrNull { a ->
-                        want.isNotEmpty() && (a.lang.startsWith(want) || a.name.contains(want))
+                        when (want) {
+                            "en" -> a.lang.startsWith("en") || a.name.contains("eng") || a.name.contains("dub")
+                            "ja" -> a.lang.startsWith("ja") || a.lang.startsWith("jp") || a.name.contains("jap") || a.name.contains("orig")
+                            "ru" -> a.lang.startsWith("ru") || a.name.contains("rus")
+                            else -> want.isNotEmpty() && (a.lang.startsWith(want) || a.name.contains(want))
+                        }
                     } ?: audioList.firstOrNull { it.isDef } ?: audioList.first()
                     playlistUrl = chosen.uri
                     text = String(fetchBytes(playlistUrl, referer), Charsets.UTF_8)
@@ -262,6 +267,8 @@ object HlsMediaHelper {
         hlsUrl: String,
         referer: String?,
         preferAudioLang: String? = null,
+        langOverride: String? = null,
+        translateToEn: Boolean = false,
         cacheKey: String? = null,
         onPartialCues: ((List<SubtitleCue>) -> Unit)? = null,
         onStatus: (String) -> Unit,
@@ -289,6 +296,8 @@ object HlsMediaHelper {
             val srt = WhisperModelManager.transcribeLocalFile(
                 context = context,
                 mediaFilePath = actual.absolutePath,
+                langOverride = langOverride ?: preferAudioLang,
+                translateToEn = translateToEn,
                 onStatus = onStatus,
                 onPartialSrt = if (onPartialCues != null) { partial ->
                     onPartialCues(AnimeApi.parseSrtOrVtt(partial))

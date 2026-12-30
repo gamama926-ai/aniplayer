@@ -80,6 +80,7 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     jlong offset_ms,
     jint start_index,
     jstring lang_j,
+    jboolean translate_to_en,
     jint n_threads
 ) {
     if (ctx_ptr == 0 || pcm_j == nullptr) {
@@ -104,12 +105,14 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     params.print_realtime = false;
     params.print_timestamps = false;
     params.print_special = false;
-    params.translate = false;
+    params.translate = (translate_to_en == JNI_TRUE);
     params.no_context = true;      // Prevents hallucination loops & saves RAM on ARM
     params.single_segment = false;
     params.greedy.best_of = 1;     // Fastest decoding on mobile ARM64
     params.temperature = 0.0f;
     params.temperature_inc = 0.2f;
+    params.no_speech_thold = 0.6f; // Skip silence/music/OP hallucinations
+    params.entropy_thold = 2.4f;
     params.language = (lang_str.empty() || lang_str == "auto") ? nullptr : lang_str.c_str();
 
     int rc = whisper_full(ctx, params, pcm.data(), static_cast<int>(pcm.size()));
