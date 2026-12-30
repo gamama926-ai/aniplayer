@@ -136,6 +136,7 @@ data class MobileSettings(
     val autoNext: Boolean = true,
     val autoSkipOpEd: Boolean = false,
     val preferAiSubtitles: Boolean = false,
+    val whisperTranslateToEn: Boolean = false,
     val subFontSizeSp: Float = 18f,
     val subBgStyle: Int = 1, // 0 = none, 1 = dark box, 2 = outline/shadow
     val subOffsetMs: Long = 0L,
@@ -155,6 +156,7 @@ object SettingsStore {
             autoNext = p.getBoolean("auto_next", true),
             autoSkipOpEd = p.getBoolean("auto_skip_op_ed", false),
             preferAiSubtitles = p.getBoolean("prefer_ai_subtitles", false),
+            whisperTranslateToEn = p.getBoolean("whisper_translate_to_en", false),
             subFontSizeSp = p.getFloat("sub_font_size", 18f).coerceIn(14f, 30f),
             subBgStyle = p.getInt("sub_bg_style", 1),
             subOffsetMs = p.getLong("sub_offset_ms", 0L),
@@ -171,6 +173,7 @@ object SettingsStore {
             .putBoolean("auto_next", s.autoNext)
             .putBoolean("auto_skip_op_ed", s.autoSkipOpEd)
             .putBoolean("prefer_ai_subtitles", s.preferAiSubtitles)
+            .putBoolean("whisper_translate_to_en", s.whisperTranslateToEn)
             .putFloat("sub_font_size", s.subFontSizeSp)
             .putInt("sub_bg_style", s.subBgStyle)
             .putLong("sub_offset_ms", s.subOffsetMs)

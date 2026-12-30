@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -215,8 +216,27 @@ fun WatchScreen(
         audioMode != "ru_dub" -> anizoneStream?.masterUrl
         else -> currentEp?.urlForQuality(selectedQuality)
     }
+    var asrLangPref by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
+    val effectiveAsrLang = if (asrLangPref == "auto") {
+        when (audioMode) {
+            "eng_dub" -> "en"
+            "eng_sub" -> "ja"
+            else -> "ru"
+        }
+    } else {
+        asrLangPref
+    }
+    val asrLangBadge = remember(effectiveAsrLang, settings.whisperTranslateToEn) {
+        val src = when (effectiveAsrLang) {
+            "en" -> "EN"
+            "ja" -> "JP"
+            "ru" -> "RU"
+            else -> "AUTO"
+        }
+        if (settings.whisperTranslateToEn && effectiveAsrLang != "en") "$src → EN" else src
+    }
     val activeReferer: String? = if (offlineFilePath == null && audioMode != "ru_dub") anizoneStream?.referer else null
-    val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}"
+    val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}_${effectiveAsrLang}_${if (settings.whisperTranslateToEn) "tr" else "orig"}"
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
 
     fun runWhisperAsr(forceRefresh: Boolean = false) {
@@ -252,11 +272,8 @@ fun WatchScreen(
             "eng_sub" -> "ja"
             else -> "ru"
         }
-        val expectedLang = when (audioMode) {
-            "eng_dub" -> "en"
-            "eng_sub" -> "ja"
-            else -> "ru"
-        }
+        val expectedLang = effectiveAsrLang
+        val translateToEn = settings.whisperTranslateToEn
         scope.launch {
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
                 if (partial.isNotEmpty() && asrCacheKey == targetKey) {
@@ -272,6 +289,7 @@ fun WatchScreen(
                     context = context,
                     mediaFilePath = offline,
                     langOverride = expectedLang,
+                    translateToEn = translateToEn,
                     onStatus = { st -> asrStatus = st },
                     onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
                 ).map { srt ->
@@ -285,6 +303,7 @@ fun WatchScreen(
                     referer = ref,
                     preferAudioLang = prefAudio,
                     langOverride = expectedLang,
+                    translateToEn = translateToEn,
                     cacheKey = if (forceRefresh) null else targetKey,
                     onPartialCues = onPartial,
                 ) { st ->
@@ -1137,7 +1156,10 @@ fun WatchScreen(
             containerColor = pal.surface,
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("Субтитры", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -1211,9 +1233,9 @@ fun WatchScreen(
                     // AI Whisper subtitle track is ALWAYS selectable (even in advance before stream loads)
                     val aiLabel = when {
                         activeModel == null -> "ИИ Whisper (нет модели)"
-                        asrRunning -> "ИИ Whisper • ..."
-                        aiSubCues.isNotEmpty() -> "ИИ Whisper (${aiSubCues.size})"
-                        else -> "ИИ Whisper (${activeModel.name})"
+                        asrRunning -> "ИИ Whisper • $asrLangBadge • ..."
+                        aiSubCues.isNotEmpty() -> "ИИ Whisper • $asrLangBadge (${aiSubCues.size})"
+                        else -> "ИИ Whisper • $asrLangBadge"
                     }
                     Box(
                         Modifier
@@ -1254,6 +1276,85 @@ fun WatchScreen(
                         ) {
                             Text(track.label, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
                         }
+                    }
+                }
+
+                // Clear, explicit Whisper language & translation controls right inside Subtitles sheet
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(pal.surface2)
+                        .border(1.dp, pal.border, shape)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val autoHint = when (audioMode) {
+                        "eng_dub" -> "EN"
+                        "eng_sub" -> "JP"
+                        else -> "RU"
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Язык ИИ-субтитров (Whisper)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(pal.accent.copy(alpha = 0.16f))
+                                .border(1.dp, pal.accent.copy(alpha = 0.45f), shape)
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(asrLangBadge, color = pal.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            "auto" to "Авто ($autoHint)",
+                            "en" to "Английский (EN)",
+                            "ru" to "Русский (RU)",
+                            "ja" to "Японский (JP)",
+                        ).forEach { (code, lbl) ->
+                            val act = asrLangPref == code
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(if (act) pal.accent else pal.surface)
+                                    .border(1.dp, if (act) pal.accent else pal.border, shape)
+                                    .clickable {
+                                        asrLangPref = code
+                                        WhisperModelManager.setAsrLang(context, code)
+                                        asrCompletedKey = null
+                                        aiSubCues = emptyList()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(lbl, color = if (act) pal.accentFg else pal.text, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Переводить речь в английский", color = pal.text, fontSize = 13.sp)
+                            Text("Из JP/RU озвучки делать EN субтитры", color = pal.muted, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = settings.whisperTranslateToEn,
+                            onCheckedChange = { tr ->
+                                onUpdateSettings(settings.copy(whisperTranslateToEn = tr))
+                                asrCompletedKey = null
+                                aiSubCues = emptyList()
+                            },
+                        )
                     }
                 }
 
