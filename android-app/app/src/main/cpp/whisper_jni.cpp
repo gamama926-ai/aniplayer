@@ -110,7 +110,9 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     params.single_segment = false;
     params.greedy.best_of = 1;     // Fastest decoding on mobile ARM64
     params.temperature = 0.0f;
-    params.temperature_inc = 0.2f;
+    params.temperature_inc = 0.0f; // Disable multi-pass temperature fallback on anime BGM/SFX
+    params.suppress_blank = true;
+    params.suppress_nst = true;
     params.no_speech_thold = 0.6f; // Skip silence/music/OP hallucinations
     params.entropy_thold = 2.4f;
     params.language = (lang_str.empty() || lang_str == "auto") ? nullptr : lang_str.c_str();

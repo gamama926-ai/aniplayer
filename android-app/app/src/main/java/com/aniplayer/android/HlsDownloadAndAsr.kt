@@ -2,8 +2,14 @@ package com.aniplayer.android
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -72,7 +78,10 @@ object HlsMediaHelper {
         for (attempt in 1..retries) {
             try {
                 val b = Request.Builder().url(url).header("User-Agent", UA)
-                if (!referer.isNullOrBlank()) b.header("Referer", referer)
+                if (!referer.isNullOrBlank()) {
+                    b.header("Referer", referer)
+                    b.header("Origin", referer.trimEnd('/'))
+                }
                 return http.newCall(b.build()).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
                     resp.body?.bytes() ?: ByteArray(0)
@@ -216,16 +225,38 @@ object HlsMediaHelper {
                     val initBytes = fetchBytes(initMapUrl, referer)
                     if (initBytes.isNotEmpty()) out.write(initBytes)
                 }
-                segments.forEachIndexed { idx, (segUrl, key, iv) ->
+                // Parallel sliding-window HLS segment download (6 concurrent connections, ordered write)
+                val sem = Semaphore(6)
+                val doneCount = AtomicInteger(0)
+                val totalSegs = segments.size
+                val windowSize = 12
+                var startIdx = 0
+                while (startIdx < totalSegs) {
                     if (!coroutineContext.isActive) error("Загрузка отменена")
-                    var data = fetchBytes(segUrl, referer)
-                    if (key != null && iv != null && data.isNotEmpty()) {
-                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-                        data = cipher.doFinal(data)
+                    val endIdx = minOf(startIdx + windowSize, totalSegs)
+                    val batch = coroutineScope {
+                        (startIdx until endIdx).map { idx ->
+                            val (segUrl, key, iv) = segments[idx]
+                            async(Dispatchers.IO) {
+                                sem.withPermit {
+                                    if (!coroutineContext.isActive) error("Загрузка отменена")
+                                    var data = fetchBytes(segUrl, referer)
+                                    if (key != null && iv != null && data.isNotEmpty()) {
+                                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+                                        data = cipher.doFinal(data)
+                                    }
+                                    val done = doneCount.incrementAndGet()
+                                    onProgress((done.toFloat() / totalSegs.toFloat()).coerceIn(0f, 0.99f))
+                                    data
+                                }
+                            }
+                        }.awaitAll()
                     }
-                    out.write(data)
-                    onProgress(((idx + 1).toFloat() / segments.size.toFloat()).coerceIn(0f, 0.99f))
+                    for (data in batch) {
+                        if (data.isNotEmpty()) out.write(data)
+                    }
+                    startIdx = endIdx
                 }
                 out.flush()
             }

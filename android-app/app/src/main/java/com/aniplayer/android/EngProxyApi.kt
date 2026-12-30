@@ -12,14 +12,53 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * kaa / anizone / anihq / anikoto / animesalt).
  * Automatically validates that the returned HLS manifest starts with #EXTM3U (skipping Cloudflare-blocked hosts).
  */
+data class ProxyCheckResult(
+    val ok: Boolean,
+    val message: String,
+    val latencyMs: Long = 0L,
+    val providersCount: Int = 0,
+)
+
 object EngProxyApi {
     private const val ANILIST_ENDPOINT = "https://graphql.anilist.co"
     private const val UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
     private val json = Json { ignoreUnknownKeys = true }
     private val http = SharedHttp.client
 
+    @Volatile
+    var lastProxyWorking: Boolean = false
+        private set
+
     // Ordered by real-world direct HLS reliability (kaa serves clean multi-audio #EXTM3U)
     private val PROVIDERS = listOf("kaa", "anizone", "anihq", "anikoto", "animesalt")
+
+    suspend fun checkHealth(proxyBaseUrl: String): ProxyCheckResult = withContext(Dispatchers.IO) {
+        val base = proxyBaseUrl.trim().trimEnd('/')
+        if (base.isEmpty()) {
+            lastProxyWorking = false
+            return@withContext ProxyCheckResult(false, "Прямой режим (прокси не задан)")
+        }
+        val t0 = System.currentTimeMillis()
+        runCatching {
+            val req = Request.Builder().url("$base/health").header("User-Agent", UA).build()
+            http.newCall(req).execute().use { resp ->
+                val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                if (!resp.isSuccessful) {
+                    lastProxyWorking = false
+                    return@use ProxyCheckResult(false, "Прокси недоступен (HTTP ${resp.code})", ms, 0)
+                }
+                val body = resp.body?.string().orEmpty()
+                val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                val count = obj?.get("providers")?.jsonArray?.size ?: 0
+                lastProxyWorking = true
+                val suffix = if (count > 0) " ($count пров. · ${ms}мс)" else " (${ms}мс)"
+                ProxyCheckResult(true, "Работает по прокси$suffix", ms, count)
+            }
+        }.getOrElse { err ->
+            lastProxyWorking = false
+            ProxyCheckResult(false, "Нет связи с прокси: ${err.message?.take(48) ?: "таймаут"}")
+        }
+    }
 
     suspend fun resolveAniListId(titleEn: String, titleRu: String): Long? = withContext(Dispatchers.IO) {
         val q = titleEn.ifBlank { titleRu }.trim()

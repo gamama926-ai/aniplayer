@@ -318,10 +318,13 @@ object WhisperModelManager {
                 } else {
                     configuredLang
                 }
-                // Use performance cores without oversubscribing big.LITTLE ARM CPUs
-                val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
-                val chunkSamples = AudioDecoder.TARGET_RATE * 45 // 45s per chunk (~2.8 MB float buffer)
+                // Optimal thread count for 8-core ARM big.LITTLE CPUs (leaves 2 cores for ExoPlayer + UI)
+                val cores = Runtime.getRuntime().availableProcessors()
+                val threads = (cores - 2).coerceIn(4, 6).coerceAtMost(cores.coerceAtLeast(1))
+                // Exact 30s Whisper encoder window (eliminates wasted 2nd encoder pass of 45s chunks = +33% faster!)
+                val chunkSamples = AudioDecoder.TARGET_RATE * 30 // 30s (~1.9 MB reusable float buffer)
                 val rawBuf = ByteArray(chunkSamples * 2)
+                val reusableFloat = FloatArray(chunkSamples)
                 val fullSrt = StringBuilder()
                 var processedSamples = 0L
                 var cueIdx = 1
@@ -339,31 +342,36 @@ object WhisperModelManager {
                         val gotSamples = readBytes / 2
                         if (gotSamples <= 0) break
 
-                        val pcmFloat = FloatArray(gotSamples)
+                        val pcmFloat = if (gotSamples == chunkSamples) reusableFloat else FloatArray(gotSamples)
+                        var sumSq = 0.0
                         for (i in 0 until gotSamples) {
                             val lo = rawBuf[i * 2].toInt() and 0xFF
                             val hi = rawBuf[i * 2 + 1].toInt()
-                            val s16 = (hi shl 8) or lo
-                            pcmFloat[i] = s16 / 32768f
+                            val v = ((hi shl 8) or lo) / 32768f
+                            pcmFloat[i] = v
+                            sumSq += (v * v).toDouble()
                         }
-
+                        val rms = kotlin.math.sqrt(sumSq / gotSamples.toDouble())
                         val offsetMs = (processedSamples * 1000L) / AudioDecoder.TARGET_RATE
                         val pct = ((processedSamples.toFloat() / totalSamples.toFloat()) * 100f).toInt().coerceIn(0, 99)
                         onStatus("Распознавание (${spec.name}): $pct%")
 
-                        val chunkSrt = WhisperNative.transcribeChunk(
-                            ctxPtr = ctxPtr,
-                            samples = pcmFloat,
-                            offsetMs = offsetMs,
-                            startIndex = cueIdx,
-                            lang = lang,
-                            translateToEn = translateToEn,
-                            threads = threads,
-                        )
-                        if (chunkSrt.isNotBlank()) {
-                            fullSrt.append(chunkSrt)
-                            cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
-                            onPartialSrt?.invoke(fullSrt.toString())
+                        // Skip pure-silence chunks (saves encoder passes on quiet credits/pauses)
+                        if (rms >= 0.0025) {
+                            val chunkSrt = WhisperNative.transcribeChunk(
+                                ctxPtr = ctxPtr,
+                                samples = pcmFloat,
+                                offsetMs = offsetMs,
+                                startIndex = cueIdx,
+                                lang = lang,
+                                translateToEn = translateToEn,
+                                threads = threads,
+                            )
+                            if (chunkSrt.isNotBlank()) {
+                                fullSrt.append(chunkSrt)
+                                cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
+                                onPartialSrt?.invoke(fullSrt.toString())
+                            }
                         }
                         processedSamples += gotSamples
                     }

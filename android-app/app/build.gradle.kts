@@ -17,7 +17,12 @@ android {
         versionName = "1.0.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            val arm64Only = project.findProperty("arm64Only")?.toString()?.toBoolean() == true
+            if (arm64Only) {
+                abiFilters += listOf("arm64-v8a")
+            } else {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         externalNativeBuild {
             cmake {

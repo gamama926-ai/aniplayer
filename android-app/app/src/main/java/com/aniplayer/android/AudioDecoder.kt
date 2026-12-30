@@ -96,7 +96,7 @@ object AudioDecoder {
 
                 while (!sawOutputEos && writtenSamples < maxOutSamples) {
                     if (!sawInputEos) {
-                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        val inIdx = codec.dequeueInputBuffer(2_000)
                         if (inIdx >= 0) {
                             val buf = codec.getInputBuffer(inIdx)
                             if (buf != null) {
@@ -120,70 +120,89 @@ object AudioDecoder {
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(info, 10_000)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val nf = codec.outputFormat
-                            if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                    // Drain all ready output buffers per iteration (eliminates 10ms polling stalls)
+                    var drainTimeout = 2_000L
+                    while (!sawOutputEos && writtenSamples < maxOutSamples) {
+                        val outIdx = codec.dequeueOutputBuffer(info, drainTimeout)
+                        drainTimeout = 0L
+                        when {
+                            outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val nf = codec.outputFormat
+                                if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                                }
+                                if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                                }
+                                if (nf.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                    pcmEncoding = nf.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                }
+                                step = sampleRate.toDouble() / TARGET_RATE.toDouble()
                             }
-                            if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
-                            }
-                            if (nf.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                                pcmEncoding = nf.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                            }
-                            step = sampleRate.toDouble() / TARGET_RATE.toDouble()
-                        }
-                        outIdx >= 0 -> {
-                            val outBuf = codec.getOutputBuffer(outIdx)
-                            if (outBuf != null && info.size > 0) {
-                                outBuf.position(info.offset)
-                                outBuf.limit(info.offset + info.size)
-                                val ch = channels.coerceAtLeast(1)
-                                val frames: Int
-                                if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                    val fb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                                    val totalFloats = fb.remaining()
-                                    frames = totalFloats / ch
-                                    if (frameMono.size < frames) frameMono = FloatArray(frames)
-                                    for (f in 0 until frames) {
-                                        var sum = 0f
-                                        val base = f * ch
-                                        for (c in 0 until ch) sum += fb.get(base + c)
-                                        frameMono[f] = (sum / ch).coerceIn(-1f, 1f)
-                                    }
-                                } else {
-                                    val sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                    val totalShorts = sb.remaining()
-                                    frames = totalShorts / ch
-                                    if (frameMono.size < frames) frameMono = FloatArray(frames)
-                                    for (f in 0 until frames) {
-                                        var sum = 0f
-                                        val base = f * ch
-                                        for (c in 0 until ch) sum += sb.get(base + c) / 32768f
-                                        frameMono[f] = (sum / ch).coerceIn(-1f, 1f)
+                            outIdx >= 0 -> {
+                                val outBuf = codec.getOutputBuffer(outIdx)
+                                if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    val ch = channels.coerceAtLeast(1)
+                                    if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                        val fb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                                        val frames = fb.remaining() / ch
+                                        if (frames > 0) {
+                                            if (frameMono.size < frames) frameMono = FloatArray(frames)
+                                            for (f in 0 until frames) {
+                                                var sum = 0f
+                                                val base = f * ch
+                                                for (c in 0 until ch) sum += fb.get(base + c)
+                                                frameMono[f] = (sum / ch).coerceIn(-1f, 1f)
+                                            }
+                                            var pos = resampleAcc
+                                            while (pos < frames && writtenSamples < maxOutSamples) {
+                                                val idx = min(pos.toInt(), frames - 1)
+                                                val s16 = (frameMono[idx] * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                                if (outChunkPos + 2 > outChunk.size) flushChunk()
+                                                outChunk[outChunkPos++] = (s16 and 0xFF).toByte()
+                                                outChunk[outChunkPos++] = ((s16 shr 8) and 0xFF).toByte()
+                                                writtenSamples++
+                                                pos += step
+                                            }
+                                            resampleAcc = pos - frames
+                                        }
+                                    } else {
+                                        // Zero-allocation integer fast-path for 16-bit PCM (99% of AAC/MP3 streams)
+                                        val sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                        val frames = sb.remaining() / ch
+                                        if (frames > 0) {
+                                            var pos = resampleAcc
+                                            while (pos < frames && writtenSamples < maxOutSamples) {
+                                                val idx = min(pos.toInt(), frames - 1)
+                                                val base = idx * ch
+                                                val s16 = if (ch == 1) {
+                                                    sb.get(base).toInt()
+                                                } else if (ch == 2) {
+                                                    (sb.get(base).toInt() + sb.get(base + 1).toInt()) shr 1
+                                                } else {
+                                                    var sum = 0
+                                                    for (c in 0 until ch) sum += sb.get(base + c).toInt()
+                                                    sum / ch
+                                                }
+                                                if (outChunkPos + 2 > outChunk.size) flushChunk()
+                                                outChunk[outChunkPos++] = (s16 and 0xFF).toByte()
+                                                outChunk[outChunkPos++] = ((s16 shr 8) and 0xFF).toByte()
+                                                writtenSamples++
+                                                pos += step
+                                            }
+                                            resampleAcc = pos - frames
+                                        }
                                     }
                                 }
-
-                                if (frames > 0) {
-                                    var pos = resampleAcc
-                                    while (pos < frames && writtenSamples < maxOutSamples) {
-                                        val idx = min(pos.toInt(), frames - 1)
-                                        val s16 = (frameMono[idx] * 32767f).roundToInt().coerceIn(-32768, 32767)
-                                        if (outChunkPos + 2 > outChunk.size) flushChunk()
-                                        outChunk[outChunkPos++] = (s16 and 0xFF).toByte()
-                                        outChunk[outChunkPos++] = ((s16 shr 8) and 0xFF).toByte()
-                                        writtenSamples++
-                                        pos += step
-                                    }
-                                    resampleAcc = pos - frames
+                                codec.releaseOutputBuffer(outIdx, false)
+                                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    sawOutputEos = true
                                 }
                             }
-                            codec.releaseOutputBuffer(outIdx, false)
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                sawOutputEos = true
-                            }
+                            else -> break
                         }
                     }
                 }

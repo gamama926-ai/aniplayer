@@ -117,17 +117,22 @@ fun VocabScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(pal.bg)
             .statusBarsPadding()
             .imePadding()
-            .padding(16.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp)
     ) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Обучение", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.width(3.dp).height(19.dp).background(pal.accent))
+                Text("Обучение", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
             Row(
                 Modifier
                     .clip(shape)

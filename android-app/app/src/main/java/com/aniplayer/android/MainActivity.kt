@@ -260,155 +260,129 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
             return@MaterialTheme
         }
 
-        Scaffold(
-            containerColor = pal.bg,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            bottomBar = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(pal.surface)
-                        .navigationBarsPadding()
-                ) {
-                    HorizontalDivider(color = pal.border, thickness = 1.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val tabs = listOf(
-                            Triple(0, Icons.Default.Home, "Главная"),
-                            Triple(1, Icons.Default.Bookmark, "Библиотека"),
-                            Triple(2, Icons.Default.School, "Обучение"),
-                            Triple(3, Icons.Default.Settings, "Настройки"),
-                        )
-                        tabs.forEach { (idx, icon, label) ->
-                            val selected = tab == idx && !searchOpen
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .clickable { tab = idx; searchOpen = false },
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(22.dp)
-                                        .height(2.dp)
-                                        .background(if (selected) pal.accent else Color.Transparent)
-                                )
-                                Spacer(Modifier.height(5.dp))
-                                Icon(
-                                    icon,
-                                    contentDescription = label,
-                                    tint = if (selected) pal.accent else pal.mutedDim,
-                                    modifier = Modifier.size(21.dp),
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    label,
-                                    color = if (selected) pal.text else pal.mutedDim,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        ) { pad ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = pad.calculateBottomPadding())
-                    .background(pal.bg)
-            ) {
-                if (searchOpen) {
-                    BackHandler { searchOpen = false }
-                    SearchOverlay(
+        Box(modifier = Modifier.fillMaxSize()) {
+            AmbientAuraBackground(pal)
+            if (searchOpen) {
+                BackHandler { searchOpen = false }
+                SearchOverlay(
+                    pal = pal,
+                    onClose = { searchOpen = false },
+                    onOpen = { rel ->
+                        searchOpen = false
+                        openReleaseItem(rel)
+                    },
+                )
+            } else {
+                when (tab) {
+                    0 -> HomeMobileScreen(
                         pal = pal,
-                        onClose = { searchOpen = false },
-                        onOpen = { rel ->
-                            searchOpen = false
-                            openReleaseItem(rel)
+                        loading = loadingHome,
+                        releases = latest,
+                        history = state.history,
+                        bookmarks = state.bookmarks,
+                        vocab = state.vocab,
+                        onSearchClick = { searchOpen = true },
+                        onRetry = { reloadHome() },
+                        onOpenRelease = { rel -> openReleaseItem(rel) },
+                        onOpenVocab = { tab = 2 },
+                        onResumeHistory = { h ->
+                            val rel = AnimeRelease(
+                                id = h.anilibertyId ?: 0L,
+                                titleRu = h.titleRu ?: h.title,
+                                titleEn = h.titleEn ?: h.title,
+                                posterUrl = h.poster,
+                                year = null,
+                                anizoneSlug = h.anizoneSlug,
+                            )
+                            openReleaseItem(rel, h.episode, h.time, h.mode)
                         },
                     )
-                } else {
-                    when (tab) {
-                        0 -> HomeMobileScreen(
+                    1 -> LibraryMobileScreen(
+                        pal = pal,
+                        bookmarks = state.bookmarks,
+                        downloads = offlineDownloads,
+                        onOpen = { b ->
+                            val rel = AnimeRelease(
+                                id = b.anilibertyId ?: 0L,
+                                titleRu = b.titleRu ?: b.title,
+                                titleEn = b.titleEn ?: b.title,
+                                posterUrl = b.poster,
+                                year = null,
+                                episodesCount = b.latestEpisodes.takeIf { it > 0 },
+                                anizoneSlug = b.anizoneSlug,
+                            )
+                            openReleaseItem(rel)
+                        },
+                        onOpenDownload = { d ->
+                            val rel = AnimeRelease(
+                                id = d.releaseId,
+                                titleRu = d.title,
+                                titleEn = d.title,
+                                posterUrl = d.poster,
+                                year = null,
+                                episodes = listOf(EpisodeStream(d.episode, null, null, null, null)),
+                            )
+                            watchLaunch = WatchLaunch(rel, d.episode, 0.0, d.mode, d.filePath)
+                        },
+                        onDeleteDownload = { d ->
+                            offlineDownloads = HlsMediaHelper.deleteDownload(context, d)
+                        },
+                    )
+                    2 -> VocabScreen(
+                        pal = pal,
+                        vocab = state.vocab,
+                        vocabActivity = state.vocabActivity,
+                        onSpeak = onSpeak,
+                        onUpdateVocab = { next, nextAct ->
+                            state = state.copy(vocab = next, vocabActivity = nextAct)
+                            LanSyncManager.saveLocalState(context, state)
+                        },
+                    )
+                    3 -> SettingsScreen(
+                        pal = pal,
+                        settings = settings,
+                        onUpdateSettings = { updateSettings(it) },
+                        syncState = state,
+                        onSynced = { merged, _ ->
+                            state = merged
+                            LanSyncManager.saveLocalState(context, merged)
+                        },
+                    )
+                }
+
+                // Floating SoundCloud-style bottom dock: Continue Mini-Bar + Frosted Glass Nav Capsule
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val lastWatched = state.history.firstOrNull()
+                    if (lastWatched != null && (tab == 0 || tab == 1)) {
+                        FloatingContinueMiniBar(
                             pal = pal,
-                            loading = loadingHome,
-                            releases = latest,
-                            history = state.history,
-                            onSearchClick = { searchOpen = true },
-                            onRetry = { reloadHome() },
-                            onOpenRelease = { rel -> openReleaseItem(rel) },
-                            onResumeHistory = { h ->
+                            item = lastWatched,
+                            onResume = {
                                 val rel = AnimeRelease(
-                                    id = h.anilibertyId ?: 0L,
-                                    titleRu = h.titleRu ?: h.title,
-                                    titleEn = h.titleEn ?: h.title,
-                                    posterUrl = h.poster,
+                                    id = lastWatched.anilibertyId ?: 0L,
+                                    titleRu = lastWatched.titleRu ?: lastWatched.title,
+                                    titleEn = lastWatched.titleEn ?: lastWatched.title,
+                                    posterUrl = lastWatched.poster,
                                     year = null,
-                                    anizoneSlug = h.anizoneSlug,
+                                    anizoneSlug = lastWatched.anizoneSlug,
                                 )
-                                openReleaseItem(rel, h.episode, h.time, h.mode)
-                            },
-                        )
-                        1 -> LibraryMobileScreen(
-                            pal = pal,
-                            bookmarks = state.bookmarks,
-                            downloads = offlineDownloads,
-                            onOpen = { b ->
-                                val rel = AnimeRelease(
-                                    id = b.anilibertyId ?: 0L,
-                                    titleRu = b.titleRu ?: b.title,
-                                    titleEn = b.titleEn ?: b.title,
-                                    posterUrl = b.poster,
-                                    year = null,
-                                    episodesCount = b.latestEpisodes.takeIf { it > 0 },
-                                    anizoneSlug = b.anizoneSlug,
-                                )
-                                openReleaseItem(rel)
-                            },
-                            onOpenDownload = { d ->
-                                val rel = AnimeRelease(
-                                    id = d.releaseId,
-                                    titleRu = d.title,
-                                    titleEn = d.title,
-                                    posterUrl = d.poster,
-                                    year = null,
-                                    episodes = listOf(EpisodeStream(d.episode, null, null, null, null)),
-                                )
-                                watchLaunch = WatchLaunch(rel, d.episode, 0.0, d.mode, d.filePath)
-                            },
-                            onDeleteDownload = { d ->
-                                offlineDownloads = HlsMediaHelper.deleteDownload(context, d)
-                            },
-                        )
-                        2 -> VocabScreen(
-                            pal = pal,
-                            vocab = state.vocab,
-                            vocabActivity = state.vocabActivity,
-                            onSpeak = onSpeak,
-                            onUpdateVocab = { next, nextAct ->
-                                state = state.copy(vocab = next, vocabActivity = nextAct)
-                                LanSyncManager.saveLocalState(context, state)
-                            },
-                        )
-                        3 -> SettingsScreen(
-                            pal = pal,
-                            settings = settings,
-                            onUpdateSettings = { updateSettings(it) },
-                            syncState = state,
-                            onSynced = { merged, _ ->
-                                state = merged
-                                LanSyncManager.saveLocalState(context, merged)
+                                openReleaseItem(rel, lastWatched.episode, lastWatched.time, lastWatched.mode)
                             },
                         )
                     }
+                    FloatingGlassNavBar(
+                        pal = pal,
+                        selectedTab = tab,
+                        searchOpen = searchOpen,
+                        onSelectTab = { tab = it; searchOpen = false },
+                    )
                 }
             }
         }
@@ -459,30 +433,95 @@ private fun HomeMobileScreen(
     loading: Boolean,
     releases: List<AnimeRelease>,
     history: List<HistoryItem>,
+    bookmarks: List<BookmarkItem>,
+    vocab: List<VocabWord>,
     onSearchClick: () -> Unit,
     onRetry: () -> Unit,
     onOpenRelease: (AnimeRelease) -> Unit,
+    onOpenVocab: () -> Unit,
     onResumeHistory: (HistoryItem) -> Unit,
 ) {
-    val cardShape = RoundedCornerShape(8.dp)
-    val chipShape = RoundedCornerShape(5.dp)
+    val cardShape = RoundedCornerShape(14.dp)
+    val heroShape = RoundedCornerShape(22.dp)
+    val chipShape = RoundedCornerShape(10.dp)
     val heroList = remember(releases) { releases.take(5) }
     var heroIdx by remember(releases) { mutableIntStateOf(0) }
     val hero = heroList.getOrNull(heroIdx) ?: releases.firstOrNull()
+    val greeting = remember { timeOfDayGreeting() }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().background(pal.bg),
-        contentPadding = PaddingValues(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 160.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // Full-bleed Cinema Hero matching Desktop DESIGN.md
+        // SoundCloud-Android style greeting header + frosted glass search button
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        greeting,
+                        color = pal.muted,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(9.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(pal.accent)
+                        )
+                        Text(
+                            "AniPlayer",
+                            color = pal.text,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.4).sp,
+                        )
+                    }
+                }
+                Box(
+                    Modifier
+                        .glassSurface(pal, shape = RoundedCornerShape(14.dp), alpha = 0.72f)
+                        .pressScale(onClick = onSearchClick)
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = "Поиск",
+                            tint = pal.text,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("Поиск", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
+        // Glass Cinema Hero Card (inset rounded 22dp card with ambient glow & tactile pressScale)
         if (hero != null) {
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(412.dp)
-                        .clickable { onOpenRelease(hero) }
+                        .padding(horizontal = 14.dp)
+                        .height(356.dp)
+                        .glassSurface(pal, shape = heroShape, alpha = 0.8f, accentGlow = true)
+                        .pressScale { onOpenRelease(hero) }
                 ) {
                     AsyncImage(
                         model = hero.posterUrl,
@@ -490,69 +529,35 @@ private fun HomeMobileScreen(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().background(pal.surface2),
                     )
-                    // Deep cinematic scrim (neutral black -> pal.bg)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0.0f to Color.Black.copy(alpha = 0.62f),
-                                    0.32f to Color.Black.copy(alpha = 0.14f),
-                                    0.64f to pal.bg.copy(alpha = 0.72f),
-                                    0.88f to pal.bg.copy(alpha = 0.96f),
-                                    1.0f to pal.bg,
+                                    0.0f to Color.Black.copy(alpha = 0.12f),
+                                    0.42f to Color.Black.copy(alpha = 0.32f),
+                                    0.78f to Color.Black.copy(alpha = 0.84f),
+                                    1.0f to Color.Black.copy(alpha = 0.94f),
                                 )
                             )
                     )
 
-                    // Floating top bar over Hero
-                    Row(
+                    // Top-left "Сейчас в тренде" glass pill
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .align(Alignment.TopStart)
+                            .padding(14.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(pal.accent)
-                            )
-                            Text(
-                                "AniPlayer",
-                                color = Color.White,
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.3).sp,
-                            )
-                        }
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Color.Black.copy(alpha = 0.52f))
-                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(7.dp))
-                                .clickable(onClick = onSearchClick)
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.Search,
-                                    contentDescription = "Поиск",
-                                    tint = Color.White.copy(alpha = 0.9f),
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text("Поиск", color = Color.White.copy(alpha = 0.92f), fontSize = 12.5.sp)
-                            }
-                        }
+                        Text(
+                            "Свежий релиз",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
 
                     // Bottom Hero content
@@ -560,14 +565,14 @@ private fun HomeMobileScreen(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             hero.titleRu,
-                            color = pal.text,
-                            fontSize = 23.sp,
-                            lineHeight = 27.sp,
+                            color = Color.White,
+                            fontSize = 21.sp,
+                            lineHeight = 25.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -578,7 +583,7 @@ private fun HomeMobileScreen(
                             hero.episodesCount?.let { "$it серий" },
                         ).joinToString("  •  ")
                         if (metaLine.isNotEmpty()) {
-                            Text(metaLine, color = pal.muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(metaLine, color = Color.White.copy(alpha = 0.78f), fontSize = 12.sp)
                         }
                         if (hero.genres.isNotEmpty()) {
                             Row(
@@ -589,24 +594,14 @@ private fun HomeMobileScreen(
                                     Box(
                                         Modifier
                                             .clip(chipShape)
-                                            .background(pal.surface.copy(alpha = 0.78f))
-                                            .border(1.dp, pal.borderStrong, chipShape)
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                            .background(Color.White.copy(alpha = 0.12f))
+                                            .border(1.dp, Color.White.copy(alpha = 0.18f), chipShape)
+                                            .padding(horizontal = 9.dp, vertical = 3.dp)
                                     ) {
-                                        Text(g, color = pal.muted, fontSize = 11.sp)
+                                        Text(g, color = Color.White.copy(alpha = 0.9f), fontSize = 11.sp)
                                     }
                                 }
                             }
-                        }
-                        if (hero.description.isNotBlank()) {
-                            Text(
-                                hero.description,
-                                color = pal.muted.copy(alpha = 0.9f),
-                                fontSize = 12.5.sp,
-                                lineHeight = 17.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                         Spacer(Modifier.height(2.dp))
                         Row(
@@ -614,25 +609,30 @@ private fun HomeMobileScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Button(
-                                onClick = { onOpenRelease(hero) },
-                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(pal.accent)
+                                    .clickable { onOpenRelease(hero) }
+                                    .padding(horizontal = 20.dp, vertical = 10.dp)
                             ) {
-                                Icon(
-                                    Icons.Default.PlayArrow,
-                                    contentDescription = null,
-                                    tint = pal.accentFg,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    "Смотреть",
-                                    color = pal.accentFg,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        tint = pal.accentFg,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        "Смотреть",
+                                        color = pal.accentFg,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                             }
                             if (heroList.size > 1) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -640,10 +640,10 @@ private fun HomeMobileScreen(
                                         val act = i == heroIdx
                                         Box(
                                             Modifier
-                                                .width(if (act) 20.dp else 7.dp)
-                                                .height(5.dp)
+                                                .width(if (act) 22.dp else 7.dp)
+                                                .height(6.dp)
                                                 .clip(RoundedCornerShape(3.dp))
-                                                .background(if (act) pal.accent else pal.borderStrong)
+                                                .background(if (act) pal.accent else Color.White.copy(alpha = 0.35f))
                                                 .clickable { heroIdx = i }
                                         )
                                     }
@@ -653,19 +653,66 @@ private fun HomeMobileScreen(
                     }
                 }
             }
-        } else {
+        }
+
+        // SoundCloud "Taste Print" inspired glass card: Learning & Watching Pulse
+        if (vocab.isNotEmpty() || bookmarks.isNotEmpty()) {
             item {
-                Row(
+                val now = System.currentTimeMillis()
+                val dueCount = remember(vocab) { vocab.count { it.dueAt <= now } }
+                val enCount = remember(vocab) { vocab.count { it.lang == "en" } }
+                val jpCount = remember(vocab) { vocab.count { it.lang == "ja" } }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 14.dp)
+                        .glassSurface(pal, shape = RoundedCornerShape(18.dp), alpha = 0.76f)
+                        .pressScale(onClick = onOpenVocab)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("AniPlayer", color = pal.text, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-                    IconButton(onClick = onSearchClick) {
-                        Icon(Icons.Default.Search, contentDescription = "Поиск", tint = pal.text)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Твой ритм", color = pal.text, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                        Box(
+                            Modifier
+                                .clip(chipShape)
+                                .background(pal.accent.copy(alpha = 0.16f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                if (dueCount > 0) "Повторить: $dueCount" else "Всё повторено",
+                                color = pal.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            Triple("EN слова", "$enCount", pal.accent),
+                            Triple("JP слова", "$jpCount", pal.success),
+                            Triple("Библиотека", "${bookmarks.size}", pal.warning),
+                        ).forEach { (lbl, num, col) ->
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(col.copy(alpha = 0.12f))
+                                    .border(1.dp, col.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(num, color = col, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                Text(lbl, color = pal.muted, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
@@ -877,7 +924,7 @@ private fun LibraryMobileScreen(
     onOpenDownload: (OfflineDownloadItem) -> Unit,
     onDeleteDownload: (OfflineDownloadItem) -> Unit,
 ) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(8.dp)
     var filter by remember { mutableStateOf<String?>(null) }
 
     val showDownloads = filter == "__downloads__"
@@ -888,16 +935,21 @@ private fun LibraryMobileScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(pal.bg)
             .statusBarsPadding()
-            .padding(16.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 140.dp)
     ) {
-        Text(
-            if (bookmarks.isEmpty()) "Библиотека" else "Библиотека (${bookmarks.size})",
-            color = pal.text,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(Modifier.width(3.dp).height(19.dp).background(pal.accent))
+            Text(
+                if (bookmarks.isEmpty()) "Библиотека" else "Библиотека (${bookmarks.size})",
+                color = pal.text,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
         Spacer(Modifier.height(12.dp))
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

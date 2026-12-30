@@ -14,3 +14,4 @@ android-app/app/.cxx/
 android-app/build/
 android-app/local.properties
 android-app/app/src/main/cpp/whisper.cpp/
+.codegraph/

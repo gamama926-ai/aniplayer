@@ -204,7 +204,7 @@ object AnimeApi {
         if (q.isEmpty()) return@withContext emptyList()
         coroutineScope {
             val dLib = async { searchAniLiberty(q) }
-            val dZone = async { AniZoneApi.search(q) }
+            val dKaa = async { KaaDirectApi.search(q) }
             val dShiki = async { searchShikimori(q) }
             val dAl = async { searchAniList(q) }
 
@@ -234,9 +234,9 @@ object AnimeApi {
                     }
                 }
             }
-            // Priority order: AniLiberty (RU+EN) -> AniZone (direct ENG/JP streams) -> Shikimori (RU catalog) -> AniList (global)
+            // Priority order: AniLiberty (RU+EN) -> KAA (direct ENG/JP streams) -> Shikimori (RU catalog) -> AniList (global)
             addAll(dLib.await())
-            addAll(dZone.await())
+            addAll(dKaa.await())
             addAll(dShiki.await())
             addAll(dAl.await())
             merged.values.toList()

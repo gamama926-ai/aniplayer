@@ -1,7 +1,11 @@
 package com.aniplayer.android
 
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
+import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
@@ -11,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -119,6 +124,16 @@ fun WatchScreen(
     var asrStatus by remember { mutableStateOf<String?>(null) }
     var asrJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadedMediaUrl by remember { mutableStateOf<String?>(null) }
+    var preloadedNextEp by remember(release.id) { mutableStateOf<Pair<Int, AniZoneStream>?>(null) }
+    var preloadingNextNum by remember(release.id) { mutableIntStateOf(-1) }
+    var streamViaProxy by remember { mutableStateOf(false) }
+    var gestureHud by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(gestureHud) {
+        if (gestureHud != null) {
+            delay(1100)
+            gestureHud = null
+        }
+    }
     var dlProgress by remember { mutableStateOf<Float?>(null) }
     var dlStatus by remember { mutableStateOf<String?>(null) }
     var currentPosSec by remember { mutableDoubleStateOf(initialPositionSec) }
@@ -164,36 +179,73 @@ fun WatchScreen(
         if (offlineFilePath != null) return@LaunchedEffect
         if (!needsEngStream) {
             anizoneStream = null
+            streamViaProxy = false
             subTracks = emptyList()
             selectedSubIdx = -1
             streamNotice = null
             return@LaunchedEffect
         }
-        streamNotice = "Поиск потока AniZone..."
-        val slug = anizoneSlug ?: AniZoneApi.findSlug(release.titleEn, release.titleRu).also { anizoneSlug = it }
-        val azRes = if (slug != null) {
-            AniZoneApi.getStream(slug, currentEpNum)
-        } else {
-            Result.failure(IllegalStateException("Аниме не найдено на AniZone"))
+        // Instant hit from background next-episode preload!
+        val pre = preloadedNextEp
+        if (pre != null && pre.first == currentEpNum) {
+            val st = pre.second
+            anizoneStream = st
+            subTracks = st.subtitles
+            streamNotice = null
+            preloadedNextEp = null
+            if (!aiSubSelected) {
+                val defIdx = st.subtitles.indexOfFirst {
+                    it.lang.startsWith("en", true) || it.label.contains("eng", true)
+                }.takeIf { it >= 0 } ?: if (st.subtitles.isNotEmpty()) 0 else -1
+                selectedSubIdx = defIdx
+                if (defIdx >= 0) {
+                    st.subtitles[defIdx].url?.let { u ->
+                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
+                    }
+                }
+            }
+            return@LaunchedEffect
         }
+        streamNotice = "Поиск ENG/Оригинал потока (KAA)..."
+        val kaaRes = KaaDirectApi.getStream(
+            titleEn = release.titleEn,
+            titleRu = release.titleRu,
+            year = release.year,
+            episode = currentEpNum,
+            wantDub = audioMode == "eng_dub",
+        )
 
-        val finalRes = if (azRes.isSuccess) {
-            azRes
-        } else if (settings.engProxyUrl.isNotBlank()) {
-            streamNotice = "AniZone недоступен — поиск через ENG-прокси..."
-            EngProxyApi.getStream(
-                proxyBaseUrl = settings.engProxyUrl,
-                titleEn = release.titleEn,
-                titleRu = release.titleRu,
-                episode = currentEpNum,
-                wantDub = audioMode == "eng_dub",
-            )
+        var usedProxy = false
+        val finalRes = if (kaaRes.isSuccess) {
+            kaaRes
         } else {
-            azRes
+            streamNotice = "KAA не нашёл — пробую AniZone..."
+            val slug = anizoneSlug ?: AniZoneApi.findSlug(release.titleEn, release.titleRu).also { anizoneSlug = it }
+            val azRes = if (slug != null) {
+                AniZoneApi.getStream(slug, currentEpNum)
+            } else {
+                kaaRes
+            }
+            if (azRes.isSuccess) {
+                azRes
+            } else if (settings.engProxyUrl.isNotBlank()) {
+                usedProxy = true
+                streamNotice = "Поиск через ENG-прокси..."
+                EngProxyApi.getStream(
+                    proxyBaseUrl = settings.engProxyUrl,
+                    titleEn = release.titleEn,
+                    titleRu = release.titleRu,
+                    episode = currentEpNum,
+                    wantDub = audioMode == "eng_dub",
+                )
+            } else {
+                kaaRes
+            }
         }
 
         finalRes.onSuccess { st ->
             anizoneStream = st
+            streamViaProxy = usedProxy
             subTracks = st.subtitles
             streamNotice = null
             if (!aiSubSelected) {
@@ -388,8 +440,18 @@ fun WatchScreen(
         loadedMediaUrl = url
 
         if (activeReferer != null) {
+            val origin = activeReferer.trimEnd('/')
             val factory = DefaultHttpDataSource.Factory()
-                .setDefaultRequestProperties(mapOf("Referer" to activeReferer))
+                .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+                .setAllowCrossProtocolRedirects(true)
+                .setDefaultRequestProperties(
+                    buildMap {
+                        if (activeReferer.isNotBlank()) {
+                            put("Referer", activeReferer)
+                            put("Origin", origin)
+                        }
+                    }
+                )
             val mediaSource = HlsMediaSource.Factory(factory)
                 .createMediaSource(MediaItem.fromUri(url))
             player.setMediaSource(mediaSource)
@@ -499,7 +561,33 @@ fun WatchScreen(
         null
     }
 
-    val shape = RoundedCornerShape(4.dp)
+    // Background next-episode preload ~75s before end (just like Desktop!)
+    LaunchedEffect(currentPosSec, durationSec, currentEpNum, audioMode, anizoneSlug, settings.engProxyUrl) {
+        if (offlineFilePath != null || audioMode == "ru_dub") return@LaunchedEffect
+        val nextNum = currentEpNum + 1
+        if (durationSec > 120.0 && (durationSec - currentPosSec) <= 75.0 &&
+            preloadingNextNum != nextNum && preloadedNextEp?.first != nextNum &&
+            release.episodes.any { it.number == nextNum }
+        ) {
+            preloadingNextNum = nextNum
+            val slug = anizoneSlug
+            val res = if (slug != null) {
+                AniZoneApi.getStream(slug, nextNum)
+            } else {
+                Result.failure(IllegalStateException("no slug"))
+            }
+            val finalPre = if (res.isSuccess) {
+                res
+            } else if (settings.engProxyUrl.isNotBlank()) {
+                EngProxyApi.getStream(settings.engProxyUrl, release.titleEn, release.titleRu, nextNum, audioMode == "eng_dub")
+            } else {
+                res
+            }
+            finalPre.onSuccess { st -> preloadedNextEp = nextNum to st }
+        }
+    }
+
+    val shape = RoundedCornerShape(7.dp)
 
     Column(
         modifier = Modifier
@@ -534,9 +622,10 @@ fun WatchScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (currentEp != null) {
+                        val subMeta = if (streamViaProxy) "Серия ${currentEp.number} • через прокси" else "Серия ${currentEp.number}"
                         Text(
-                            "Серия ${currentEp.number}",
-                            color = pal.muted,
+                            subMeta,
+                            color = if (streamViaProxy) pal.success else pal.muted,
                             fontSize = 12.sp,
                         )
                     }
@@ -560,38 +649,136 @@ fun WatchScreen(
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
             }
         ) {
+            var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = true
+                        playerViewRef = this
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Fullscreen toggle button (top-right inside video)
-            IconButton(
-                onClick = {
-                    isFullscreen = !isFullscreen
-                    activity?.requestedOrientation = if (isFullscreen) {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            // Mobile video gestures: single-tap toggles PlayerView controls, double-tap (±10s), vertical drag (brightness/volume)
+            val audioMgr = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(player) {
+                        detectTapGestures(
+                            onTap = {
+                                val pv = playerViewRef
+                                if (pv != null) {
+                                    if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
+                                }
+                            },
+                            onDoubleTap = { offset ->
+                                val deltaMs = if (offset.x < size.width / 2f) -10_000L else 10_000L
+                                val nextPos = (player.currentPosition + deltaMs).coerceAtLeast(0L)
+                                player.seekTo(nextPos)
+                                gestureHud = if (deltaMs < 0) "« −10 с" else "+10 с »"
+                            },
+                        )
                     }
-                },
+                    .pointerInput(activity, audioMgr) {
+                        var isLeft = true
+                        var dragAcc = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { start ->
+                                isLeft = start.x < size.width / 2f
+                                dragAcc = 0f
+                            },
+                            onVerticalDrag = { _, dragAmount ->
+                                dragAcc += -dragAmount
+                                if (kotlin.math.abs(dragAcc) < 18f) return@detectVerticalDragGestures
+                                val stepSign = if (dragAcc > 0f) 1 else -1
+                                dragAcc = 0f
+                                if (isLeft) {
+                                    val win = activity?.window ?: return@detectVerticalDragGestures
+                                    val lp = win.attributes
+                                    val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                    val next = (cur + stepSign * 0.06f).coerceIn(0.05f, 1.0f)
+                                    lp.screenBrightness = next
+                                    win.attributes = lp
+                                    gestureHud = "Яркость ${(next * 100).toInt()}%"
+                                } else if (audioMgr != null) {
+                                    val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                    val curVol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                    val nextVol = (curVol + stepSign).coerceIn(0, maxVol)
+                                    audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                    gestureHud = "Громкость ${(nextVol * 100) / maxVol}%"
+                                }
+                            },
+                        )
+                    }
+            )
+
+            // Gesture HUD pill (brightness / volume / ±10s)
+            gestureHud?.let { hud ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(shape)
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), shape)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Text(hud, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // Top-right video overlay buttons: Picture-in-Picture + Fullscreen
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .size(36.dp)
-                    .clip(shape)
-                    .background(Color.Black.copy(alpha = 0.55f)),
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                    contentDescription = "Полный экран",
-                    tint = Color.White,
-                )
+                if (activity != null) {
+                    IconButton(
+                        onClick = {
+                            runCatching {
+                                val params = PictureInPictureParams.Builder()
+                                    .setAspectRatio(Rational(16, 9))
+                                    .build()
+                                activity.enterPictureInPictureMode(params)
+                            }
+                        },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(shape)
+                            .background(Color.Black.copy(alpha = 0.55f)),
+                    ) {
+                        Icon(
+                            Icons.Default.PictureInPictureAlt,
+                            contentDescription = "Картинка в картинке",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        isFullscreen = !isFullscreen
+                        activity?.requestedOrientation = if (isFullscreen) {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(shape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                ) {
+                    Icon(
+                        if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        contentDescription = "Полный экран",
+                        tint = Color.White,
+                    )
+                }
             }
 
             // Skip OP/ED button
@@ -929,6 +1116,61 @@ fun WatchScreen(
                                         }
                                     },
                                 )
+                                // Batch download next 3 episodes in sequence
+                                val nextBatch = release.episodes.filter { it.number >= currentEpNum }.take(3)
+                                if (nextBatch.size > 1 && audioMode == "ru_dub") {
+                                    ActionChip(
+                                        pal = pal,
+                                        label = "Скачать +${nextBatch.size}",
+                                        onClick = {
+                                            if (dlProgress == null) {
+                                                val qSel = selectedQuality
+                                                val qLbl = qSel?.let { "${it}p" } ?: "Авто"
+                                                dlProgress = 0.01f
+                                                scope.launch {
+                                                    var saved = 0
+                                                    for ((i, epItem) in nextBatch.withIndex()) {
+                                                        val epUrl = epItem.urlForQuality(qSel) ?: continue
+                                                        dlStatus = "Пакетная загрузка: серия ${epItem.number} (${i + 1}/${nextBatch.size})"
+                                                        val id = "${release.id}_${audioMode}_ep${epItem.number}_${System.currentTimeMillis()}"
+                                                        val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
+                                                        val res = HlsMediaHelper.downloadHlsToTs(
+                                                            hlsUrl = epUrl,
+                                                            referer = null,
+                                                            destFile = dest,
+                                                            onProgress = { p ->
+                                                                dlProgress = ((i + p) / nextBatch.size.toFloat()).coerceIn(0.01f, 0.99f)
+                                                            },
+                                                        )
+                                                        res.onSuccess { f ->
+                                                            saved++
+                                                            val list = HlsMediaHelper.loadDownloads(context).toMutableList()
+                                                            list.add(
+                                                                0,
+                                                                OfflineDownloadItem(
+                                                                    id = id,
+                                                                    releaseId = release.id,
+                                                                    title = release.titleRu,
+                                                                    poster = release.posterUrl,
+                                                                    episode = epItem.number,
+                                                                    mode = audioMode,
+                                                                    qualityLabel = qLbl,
+                                                                    filePath = f.absolutePath,
+                                                                    sizeBytes = f.length(),
+                                                                    createdAt = System.currentTimeMillis(),
+                                                                )
+                                                            )
+                                                            HlsMediaHelper.saveDownloads(context, list)
+                                                            onDownloadsChanged()
+                                                        }
+                                                    }
+                                                    dlProgress = null
+                                                    dlStatus = "Сохранено офлайн: $saved из ${nextBatch.size} серий"
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                         streamNotice?.let { Text(it, color = pal.warning, fontSize = 12.sp) }
@@ -1461,7 +1703,7 @@ fun WatchScreen(
 
 @Composable
 private fun ActionChip(pal: Palette, label: String, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(7.dp)
     Box(
         modifier = Modifier
             .clip(shape)

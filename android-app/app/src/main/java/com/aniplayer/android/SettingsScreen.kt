@@ -29,9 +29,23 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(14.dp)
+    val chipShape = RoundedCornerShape(10.dp)
 
     var section by remember { mutableIntStateOf(0) } // 0 = Оформление, 1 = Плеер, 2 = Whisper, 3 = Синхронизация
+
+    // ENG proxy live health state
+    var proxyStatus by remember { mutableStateOf<ProxyCheckResult?>(null) }
+    var proxyChecking by remember { mutableStateOf(false) }
+    LaunchedEffect(settings.engProxyUrl) {
+        if (settings.engProxyUrl.isNotBlank()) {
+            proxyChecking = true
+            proxyStatus = EngProxyApi.checkHealth(settings.engProxyUrl)
+            proxyChecking = false
+        } else {
+            proxyStatus = null
+        }
+    }
 
     // Whisper states (backed by process-wide Foreground Service StateFlow — never lost on tab switch or minimize!)
     val dlState by WhisperModelManager.downloadState.collectAsState()
@@ -51,12 +65,34 @@ fun SettingsScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(pal.bg)
             .statusBarsPadding()
             .imePadding()
-            .padding(16.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp)
     ) {
-        Text("Настройки", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.width(3.dp).height(19.dp).background(pal.accent))
+                Text("Настройки", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+            if (proxyStatus?.ok == true) {
+                Box(
+                    Modifier
+                        .clip(chipShape)
+                        .background(pal.success.copy(alpha = 0.14f))
+                        .border(1.dp, pal.success.copy(alpha = 0.45f), chipShape)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text("● Работает по прокси", color = pal.success, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
         Spacer(Modifier.height(12.dp))
 
         // Clean section switcher
@@ -87,13 +123,16 @@ fun SettingsScreen(
         Spacer(Modifier.height(16.dp))
 
         when (section) {
-            // 1. Themes (all 12 PC themes)
+            // 1. Themes (all 12 PC themes — SoundCloud Visual style with glowing color swatch circles)
             0 -> {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
                     items(AppTheme.entries.chunked(2)) { row ->
                         Row(
                             Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             row.forEach { t ->
                                 val preview = Palette.forTheme(t)
@@ -101,32 +140,50 @@ fun SettingsScreen(
                                 Column(
                                     Modifier
                                         .weight(1f)
-                                        .clip(shape)
-                                        .background(preview.surface)
-                                        .border(
-                                            if (active) 2.dp else 1.dp,
-                                            if (active) preview.accent else preview.border,
-                                            shape,
+                                        .glassSurface(
+                                            pal = preview,
+                                            shape = shape,
+                                            alpha = 0.88f,
+                                            accentGlow = active,
                                         )
-                                        .clickable { onUpdateSettings(settings.copy(theme = t)) }
+                                        .pressScale { onUpdateSettings(settings.copy(theme = t)) }
                                         .padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Box(
+                                                Modifier
+                                                    .size(16.dp)
+                                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                                    .background(preview.accent)
+                                            )
+                                            Box(
+                                                Modifier
+                                                    .size(16.dp)
+                                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                                    .background(preview.bg)
+                                                    .border(1.dp, preview.borderStrong, androidx.compose.foundation.shape.CircleShape)
+                                            )
+                                        }
+                                        if (active) {
+                                            Text("Активна", color = preview.accent, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                     Text(
                                         t.label,
                                         color = preview.text,
-                                        fontSize = 13.sp,
+                                        fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(preview.accent)
+                                        maxLines = 1,
                                     )
                                 }
                             }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -227,10 +284,44 @@ fun SettingsScreen(
 
                             HorizontalDivider(color = pal.border)
 
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Резервный ENG Dub прокси (Anivexa API)", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Text(
-                                    "Используется автоматически, если тайтл не найден на AniZone (например http://10.0.2.2:4044 или http://192.168.x.x:4044)",
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Резервный ENG Dub прокси", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    val st = proxyStatus
+                                    val badgeColor = when {
+                                        proxyChecking -> pal.warning
+                                        st?.ok == true -> pal.success
+                                        settings.engProxyUrl.isNotBlank() && st != null -> pal.badRed
+                                        else -> pal.muted
+                                    }
+                                    val badgeText = when {
+                                        proxyChecking -> "Проверка..."
+                                        st?.ok == true -> "● Работает по прокси"
+                                        settings.engProxyUrl.isNotBlank() && st != null -> "● Недоступен"
+                                        else -> "Прямой режим"
+                                    }
+                                    Box(
+                                        Modifier
+                                            .clip(chipShape)
+                                            .background(badgeColor.copy(alpha = 0.14f))
+                                            .border(1.dp, badgeColor.copy(alpha = 0.4f), chipShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(badgeText, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                proxyStatus?.let { st ->
+                                    Text(
+                                        st.message,
+                                        color = if (st.ok) pal.success else pal.badRed,
+                                        fontSize = 12.sp,
+                                    )
+                                } ?: Text(
+                                    "Если тайтл не найден на AniZone, плеер подключится к Anivexa API (например http://192.168.x.x:4044)",
                                     color = pal.muted,
                                     fontSize = 12.sp,
                                 )
@@ -241,6 +332,53 @@ fun SettingsScreen(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                proxyChecking = true
+                                                proxyStatus = EngProxyApi.checkHealth(settings.engProxyUrl)
+                                                proxyChecking = false
+                                            }
+                                        },
+                                        enabled = !proxyChecking && settings.engProxyUrl.isNotBlank(),
+                                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                        shape = chipShape,
+                                    ) {
+                                        Text("Проверить", color = pal.accentFg, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                proxyChecking = true
+                                                val foundPeers = LanSyncManager.discoverPeers()
+                                                val candidates = buildList {
+                                                    foundPeers.forEach { add("http://${it.ip}:4044") }
+                                                    add("http://10.0.2.2:4044")
+                                                }
+                                                var hit: Pair<String, ProxyCheckResult>? = null
+                                                for (cand in candidates) {
+                                                    val res = EngProxyApi.checkHealth(cand)
+                                                    if (res.ok) {
+                                                        hit = cand to res
+                                                        break
+                                                    }
+                                                }
+                                                if (hit != null) {
+                                                    onUpdateSettings(settings.copy(engProxyUrl = hit.first))
+                                                    proxyStatus = hit.second
+                                                } else {
+                                                    proxyStatus = ProxyCheckResult(false, "Прокси на порту 4044 в Wi-Fi не найден")
+                                                }
+                                                proxyChecking = false
+                                            }
+                                        },
+                                        enabled = !proxyChecking,
+                                        shape = chipShape,
+                                    ) {
+                                        Text("Найти в Wi-Fi", color = pal.text, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
