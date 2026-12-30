@@ -95,14 +95,32 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
         }
     }
 
-    fun openRelease(id: Long, ep: Int = 0, posSec: Double = 0.0, mode: String = settings.defaultMode) {
+    fun openReleaseItem(
+        rel: AnimeRelease,
+        ep: Int = 0,
+        posSec: Double = 0.0,
+        mode: String = settings.defaultMode,
+    ) {
         scope.launch {
-            val full = AnimeApi.fetchReleaseDetails(id) ?: return@launch
-            val hist = state.history.find { it.anilibertyId == id }
+            val (playable, forcedMode) = AnimeApi.resolvePlayableRelease(rel)
+            val hist = state.history.find {
+                (playable.id > 0L && it.anilibertyId == playable.id) ||
+                    (playable.anizoneSlug != null && it.anizoneSlug == playable.anizoneSlug)
+            }
             val startEp = if (ep > 0) ep else (hist?.episode ?: 1)
             val startPos = if (posSec > 0.0) posSec else (if (hist?.episode == startEp) hist.time else 0.0)
-            watchLaunch = WatchLaunch(full, startEp, startPos, mode)
+            val finalMode = forcedMode ?: mode
+            watchLaunch = WatchLaunch(playable, startEp, startPos, finalMode)
         }
+    }
+
+    fun openRelease(id: Long, ep: Int = 0, posSec: Double = 0.0, mode: String = settings.defaultMode) {
+        openReleaseItem(
+            AnimeRelease(id = id, titleRu = "", titleEn = "", posterUrl = null, year = null),
+            ep,
+            posSec,
+            mode,
+        )
     }
 
     LaunchedEffect(Unit) {
@@ -291,7 +309,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         onClose = { searchOpen = false },
                         onOpen = { rel ->
                             searchOpen = false
-                            openRelease(rel.id)
+                            openReleaseItem(rel)
                         },
                     )
                 } else {
@@ -303,11 +321,17 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             history = state.history,
                             onSearchClick = { searchOpen = true },
                             onRetry = { reloadHome() },
-                            onOpenRelease = { rel -> openRelease(rel.id) },
+                            onOpenRelease = { rel -> openReleaseItem(rel) },
                             onResumeHistory = { h ->
-                                h.anilibertyId?.let { id ->
-                                    openRelease(id, h.episode, h.time, h.mode)
-                                }
+                                val rel = AnimeRelease(
+                                    id = h.anilibertyId ?: 0L,
+                                    titleRu = h.titleRu ?: h.title,
+                                    titleEn = h.titleEn ?: h.title,
+                                    posterUrl = h.poster,
+                                    year = null,
+                                    anizoneSlug = h.anizoneSlug,
+                                )
+                                openReleaseItem(rel, h.episode, h.time, h.mode)
                             },
                         )
                         1 -> LibraryMobileScreen(
@@ -315,9 +339,16 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             bookmarks = state.bookmarks,
                             downloads = offlineDownloads,
                             onOpen = { b ->
-                                b.anilibertyId?.let { id ->
-                                    openRelease(id)
-                                }
+                                val rel = AnimeRelease(
+                                    id = b.anilibertyId ?: 0L,
+                                    titleRu = b.titleRu ?: b.title,
+                                    titleEn = b.titleEn ?: b.title,
+                                    posterUrl = b.poster,
+                                    year = null,
+                                    episodesCount = b.latestEpisodes.takeIf { it > 0 },
+                                    anizoneSlug = b.anizoneSlug,
+                                )
+                                openReleaseItem(rel)
                             },
                             onOpenDownload = { d ->
                                 val rel = AnimeRelease(
@@ -861,6 +892,15 @@ private fun SearchOverlay(
             .imePadding()
             .padding(16.dp)
     ) {
+        LaunchedEffect(query) {
+            val q = query.trim()
+            if (q.length < 2) {
+                results = emptyList()
+                return@LaunchedEffect
+            }
+            kotlinx.coroutines.delay(300)
+            results = AnimeApi.search(q)
+        }
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -868,11 +908,8 @@ private fun SearchOverlay(
         ) {
             OutlinedTextField(
                 value = query,
-                onValueChange = { q ->
-                    query = q
-                    scope.launch { results = AnimeApi.search(q) }
-                },
-                placeholder = { Text("Поиск аниме...") },
+                onValueChange = { q -> query = q },
+                placeholder = { Text("Поиск по всем источникам...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
@@ -882,7 +919,7 @@ private fun SearchOverlay(
         }
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(results, key = { it.id }) { item ->
+            items(results, key = { "${it.source}_${it.id}_${it.titleEn}" }) { item ->
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -904,9 +941,15 @@ private fun SearchOverlay(
                         if (item.titleEn != item.titleRu) {
                             Text(item.titleEn, color = pal.muted, fontSize = 12.sp)
                         }
-                        item.year?.let {
-                            Text("$it", color = pal.mutedDim, fontSize = 11.sp)
+                        val srcLabel = when (item.source) {
+                            "aniliberty" -> "AniLibria"
+                            "anizone" -> "AniZone"
+                            "shikimori" -> "Shikimori"
+                            "anilist" -> "AniList"
+                            else -> item.source
                         }
+                        val meta = listOfNotNull(item.year?.toString(), srcLabel).joinToString(" • ")
+                        Text(meta, color = pal.mutedDim, fontSize = 11.sp)
                     }
                 }
             }

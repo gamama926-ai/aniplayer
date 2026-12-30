@@ -80,13 +80,7 @@ object WhisperModelManager {
         ),
     )
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val http = SharedHttp.withReadTimeout(120)
 
     fun refreshDownloadedIds(context: Context): Set<String> {
         val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()

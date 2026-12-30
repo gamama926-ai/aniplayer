@@ -22,13 +22,42 @@ object AniZoneApi {
     private const val UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val http = SharedHttp.client
 
     private val reItems = Regex("""items:\s*JSON\.parse\('((?:\\.|[^'\\])*)'\)""")
     private val rePlayer = Regex("""vidstackPlayer\(JSON\.parse\('((?:\\.|[^'\\])*)'\)\)""")
+
+    suspend fun search(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        runCatching {
+            val url = "$BASE/anime?search=${URLEncoder.encode(q, "UTF-8")}"
+            val req = Request.Builder().url(url).header("User-Agent", UA).build()
+            val html = http.newCall(req).execute().use { it.body?.string().orEmpty() }
+            val m = reItems.find(html) ?: return@runCatching emptyList()
+            val decoded = decodeJsSingleQuotedJson(m.groupValues[1]) ?: return@runCatching emptyList()
+            val arr = json.parseToJsonElement(decoded).jsonArray
+            arr.mapNotNull { el ->
+                val obj = el.jsonObject
+                val slug = obj["slug"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val title = obj["main_title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: slug
+                val poster = obj["poster"]?.jsonPrimitive?.contentOrNull
+                val epCount = obj["episodes_count"]?.jsonPrimitive?.intOrNull
+                    ?: obj["total_episodes"]?.jsonPrimitive?.intOrNull
+                val year = obj["year"]?.jsonPrimitive?.intOrNull
+                AnimeRelease(
+                    id = -slug.hashCode().toLong().let { if (it == 0L) 1L else kotlin.math.abs(it) },
+                    titleRu = title,
+                    titleEn = title,
+                    posterUrl = poster,
+                    year = year,
+                    episodesCount = epCount,
+                    anizoneSlug = slug,
+                    source = "anizone",
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
 
     private fun decodeJsSingleQuotedJson(literal: String): String? {
         val sb = StringBuilder(literal.length + 2)
@@ -119,10 +148,7 @@ object IntegrationsApi {
     private const val SHIKIMORI_BASE = "https://shikimori.io/api"
     private const val SHIKI_UA = "AniPlayerMobile/1.0"
     private val json = Json { ignoreUnknownKeys = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val http = SharedHttp.client
 
     suspend fun verifyAniList(token: String): Result<String> = withContext(Dispatchers.IO) {
         val tok = token.trim()

@@ -2,6 +2,7 @@ package com.aniplayer.android
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -33,11 +34,7 @@ data class OfflineDownloadItem(
 object HlsMediaHelper {
     private const val UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val http = SharedHttp.withReadTimeout(25)
 
     fun downloadsDir(context: Context): File =
         File(context.filesDir, "offline_downloads").apply { mkdirs() }
@@ -70,13 +67,22 @@ object HlsMediaHelper {
         return runCatching { URI(base).resolve(rel).toString() }.getOrDefault(rel)
     }
 
-    private fun fetchBytes(url: String, referer: String?): ByteArray {
-        val b = Request.Builder().url(url).header("User-Agent", UA)
-        if (!referer.isNullOrBlank()) b.header("Referer", referer)
-        return http.newCall(b.build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            resp.body?.bytes() ?: ByteArray(0)
+    private fun fetchBytes(url: String, referer: String?, retries: Int = 3): ByteArray {
+        var lastErr: Exception? = null
+        for (attempt in 1..retries) {
+            try {
+                val b = Request.Builder().url(url).header("User-Agent", UA)
+                if (!referer.isNullOrBlank()) b.header("Referer", referer)
+                return http.newCall(b.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    resp.body?.bytes() ?: ByteArray(0)
+                }
+            } catch (e: Exception) {
+                lastErr = e
+                if (attempt < retries) Thread.sleep(350L * attempt)
+            }
         }
+        throw (lastErr ?: IllegalStateException("Ошибка сети"))
     }
 
     /**
@@ -206,6 +212,7 @@ object HlsMediaHelper {
                     if (initBytes.isNotEmpty()) out.write(initBytes)
                 }
                 segments.forEachIndexed { idx, (segUrl, key, iv) ->
+                    if (!coroutineContext.isActive) error("Загрузка отменена")
                     var data = fetchBytes(segUrl, referer)
                     if (key != null && iv != null && data.isNotEmpty()) {
                         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")

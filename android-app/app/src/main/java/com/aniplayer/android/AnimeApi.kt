@@ -1,6 +1,8 @@
 package com.aniplayer.android
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -11,26 +13,36 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 object AnimeApi {
-    private const val ANILIBERTY_BASE = "https://aniliberty.top"
-    private val json = Json { ignoreUnknownKeys = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    // Primary + automatic fallback mirrors for AniLiberty API
+    private val ANILIBERTY_MIRRORS = listOf(
+        "https://aniliberty.top",
+        "https://anilibria.top",
+        "https://anilibria.wtf",
+    )
+    private val SHIKIMORI_MIRRORS = listOf(
+        "https://shikimori.io",
+        "https://shikimori.one",
+    )
+    private const val ANILIST_ENDPOINT = "https://graphql.anilist.co"
+    private const val SHIKI_UA = "AniPlayerMobile/1.0"
 
-    private fun parseRelease(obj: JsonObject): AnimeRelease {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val http = SharedHttp.client
+
+    private fun parseRelease(obj: JsonObject, baseUrl: String): AnimeRelease {
         val id = obj["id"]?.jsonPrimitive?.longOrNull ?: 0L
         val nameObj = obj["name"]?.jsonObject
         val titleRu = nameObj?.get("main")?.jsonPrimitive?.contentOrNull ?: "Без названия"
         val titleEn = nameObj?.get("english")?.jsonPrimitive?.contentOrNull ?: titleRu
         val posterPath = obj["poster"]?.jsonObject?.get("src")?.jsonPrimitive?.contentOrNull
-        val posterUrl = posterPath?.let { if (it.startsWith("http")) it else "$ANILIBERTY_BASE$it" }
+        val posterUrl = posterPath?.let { if (it.startsWith("http")) it else "$baseUrl$it" }
         val year = obj["year"]?.jsonPrimitive?.intOrNull
         val type = obj["type"]?.jsonObject?.get("description")?.jsonPrimitive?.contentOrNull
         val desc = obj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -68,45 +80,210 @@ object AnimeApi {
             genres = genres,
             episodesCount = epTotal ?: eps.size.takeIf { it > 0 },
             episodes = eps,
+            source = "aniliberty",
         )
     }
 
+    private fun getFromMirrors(mirrors: List<String>, path: String, ua: String? = null): Pair<String, String>? {
+        for (base in mirrors) {
+            val res = runCatching {
+                val b = Request.Builder().url("$base$path")
+                if (ua != null) b.header("User-Agent", ua)
+                http.newCall(b.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string()
+                    if (body.isNullOrBlank()) null else (base to body)
+                }
+            }.getOrNull()
+            if (res != null) return res
+        }
+        return null
+    }
+
     suspend fun fetchLatest(): List<AnimeRelease> = withContext(Dispatchers.IO) {
+        val (base, text) = getFromMirrors(ANILIBERTY_MIRRORS, "/api/v1/anime/releases/latest?limit=28")
+            ?: return@withContext emptyList()
         runCatching {
-            val req = Request.Builder()
-                .url("$ANILIBERTY_BASE/api/v1/anime/releases/latest?limit=28")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string() ?: return@use emptyList()
-                json.parseToJsonElement(text).jsonArray.map { parseRelease(it.jsonObject) }
+            json.parseToJsonElement(text).jsonArray.map { parseRelease(it.jsonObject, base) }
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun searchAniLiberty(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
+        val enc = URLEncoder.encode(query.trim(), "UTF-8")
+        val (base, text) = getFromMirrors(ANILIBERTY_MIRRORS, "/api/v1/app/search/releases?query=$enc")
+            ?: return@withContext emptyList()
+        runCatching {
+            json.parseToJsonElement(text).jsonArray.map { parseRelease(it.jsonObject, base) }
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun searchShikimori(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
+        val enc = URLEncoder.encode(query.trim(), "UTF-8")
+        val (base, text) = getFromMirrors(SHIKIMORI_MIRRORS, "/api/animes?search=$enc&limit=15", SHIKI_UA)
+            ?: return@withContext emptyList()
+        runCatching {
+            json.parseToJsonElement(text).jsonArray.mapNotNull { el ->
+                val obj = el.jsonObject
+                val shikiId = obj["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+                val nameEn = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val nameRu = obj["russian"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: nameEn
+                val imgPath = obj["image"]?.jsonObject?.get("original")?.jsonPrimitive?.contentOrNull
+                val poster = imgPath?.let { if (it.startsWith("http")) it else "$base$it" }
+                val year = obj["aired_on"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+                val eps = obj["episodes"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                    ?: obj["episodes_aired"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.uppercase()
+                AnimeRelease(
+                    id = -abs(shikiId + 1_000_000L),
+                    titleRu = nameRu,
+                    titleEn = nameEn,
+                    posterUrl = poster,
+                    year = year,
+                    type = kind,
+                    episodesCount = eps,
+                    source = "shikimori",
+                )
             }
         }.getOrDefault(emptyList())
     }
 
-    suspend fun search(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
+    private suspend fun searchAniList(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
         runCatching {
-            val enc = URLEncoder.encode(query.trim(), "UTF-8")
+            val escaped = query.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+            val gql = """{"query":"query { Page(perPage: 12) { media(search: \"$escaped\", type: ANIME) { id title { romaji english native } coverImage { large } seasonYear episodes format description(asHtml: false) genres } } }"}"""
             val req = Request.Builder()
-                .url("$ANILIBERTY_BASE/api/v1/app/search/releases?query=$enc")
+                .url(ANILIST_ENDPOINT)
+                .post(gql.toRequestBody("application/json".toMediaType()))
                 .build()
             http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string() ?: return@use emptyList()
-                json.parseToJsonElement(text).jsonArray.map { parseRelease(it.jsonObject) }
+                if (!resp.isSuccessful) return@use emptyList()
+                val txt = resp.body?.string().orEmpty()
+                val media = json.parseToJsonElement(txt).jsonObject["data"]?.jsonObject
+                    ?.get("Page")?.jsonObject?.get("media")?.jsonArray ?: return@use emptyList()
+                media.mapNotNull { el ->
+                    val m = el.jsonObject
+                    val alId = m["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+                    val t = m["title"]?.jsonObject
+                    val en = t?.get("english")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: t?.get("romaji")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
+                    val romaji = t?.get("romaji")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: en
+                    val poster = m["coverImage"]?.jsonObject?.get("large")?.jsonPrimitive?.contentOrNull
+                    val year = m["seasonYear"]?.jsonPrimitive?.intOrNull
+                    val eps = m["episodes"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                    val fmt = m["format"]?.jsonPrimitive?.contentOrNull
+                    val desc = m["description"]?.jsonPrimitive?.contentOrNull
+                        ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
+                    val genres = m["genres"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    AnimeRelease(
+                        id = -abs(alId + 2_000_000L),
+                        titleRu = romaji,
+                        titleEn = en,
+                        posterUrl = poster,
+                        year = year,
+                        type = fmt,
+                        description = desc,
+                        genres = genres,
+                        episodesCount = eps,
+                        source = "anilist",
+                    )
+                }
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun normKey(s: String): String =
+        s.lowercase().replace(Regex("[^a-zа-яё0-9]+"), "")
+
+    /**
+     * Multi-source parallel search across AniLiberty (with mirrors), AniZone, Shikimori, and AniList.
+     * Merges and deduplicates results so titles missing from the primary source are still found and playable.
+     */
+    suspend fun search(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        coroutineScope {
+            val dLib = async { searchAniLiberty(q) }
+            val dZone = async { AniZoneApi.search(q) }
+            val dShiki = async { searchShikimori(q) }
+            val dAl = async { searchAniList(q) }
+
+            val merged = LinkedHashMap<String, AnimeRelease>()
+            fun addAll(items: List<AnimeRelease>) {
+                for (item in items) {
+                    val kEn = normKey(item.titleEn)
+                    val kRu = normKey(item.titleRu)
+                    val existingKey = when {
+                        kEn.isNotEmpty() && merged.containsKey(kEn) -> kEn
+                        kRu.isNotEmpty() && merged.containsKey(kRu) -> kRu
+                        else -> null
+                    }
+                    if (existingKey != null) {
+                        val cur = merged[existingKey]!!
+                        merged[existingKey] = cur.copy(
+                            titleRu = if (cur.source == "anilist" && item.source == "shikimori") item.titleRu else cur.titleRu,
+                            posterUrl = cur.posterUrl ?: item.posterUrl,
+                            description = cur.description.ifBlank { item.description },
+                            genres = cur.genres.ifEmpty { item.genres },
+                            episodesCount = cur.episodesCount ?: item.episodesCount,
+                            anizoneSlug = cur.anizoneSlug ?: item.anizoneSlug,
+                        )
+                    } else {
+                        val key = kEn.ifEmpty { kRu }.ifEmpty { "${item.source}_${item.id}" }
+                        merged[key] = item
+                    }
+                }
+            }
+            // Priority order: AniLiberty (RU+EN) -> AniZone (direct ENG/JP streams) -> Shikimori (RU catalog) -> AniList (global)
+            addAll(dLib.await())
+            addAll(dZone.await())
+            addAll(dShiki.await())
+            addAll(dAl.await())
+            merged.values.toList()
+        }
     }
 
     suspend fun fetchReleaseDetails(id: Long): AnimeRelease? = withContext(Dispatchers.IO) {
+        if (id <= 0L) return@withContext null
+        val (base, text) = getFromMirrors(ANILIBERTY_MIRRORS, "/api/v1/anime/releases/$id")
+            ?: return@withContext null
         runCatching {
-            val req = Request.Builder()
-                .url("$ANILIBERTY_BASE/api/v1/anime/releases/$id")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string() ?: return@use null
-                parseRelease(json.parseToJsonElement(text).jsonObject)
-            }
+            parseRelease(json.parseToJsonElement(text).jsonObject, base)
         }.getOrNull()
+    }
+
+    /**
+     * Resolves any AnimeRelease (from AniLiberty, AniZone, Shikimori, or AniList) into a playable release.
+     * If it's not on AniLiberty, tries matching on AniLiberty first, then falls back to AniZone virtual episodes.
+     */
+    suspend fun resolvePlayableRelease(rel: AnimeRelease): Pair<AnimeRelease, String?> = withContext(Dispatchers.IO) {
+        if (rel.id > 0L) {
+            val full = fetchReleaseDetails(rel.id)
+            if (full != null) {
+                return@withContext (full.copy(anizoneSlug = full.anizoneSlug ?: rel.anizoneSlug) to null)
+            }
+        }
+        // Try finding a matching RU release on AniLiberty by title
+        val libHit = (searchAniLiberty(rel.titleRu) + if (rel.titleEn != rel.titleRu) searchAniLiberty(rel.titleEn) else emptyList())
+            .firstOrNull { cand ->
+                val cEn = normKey(cand.titleEn)
+                val cRu = normKey(cand.titleRu)
+                val rEn = normKey(rel.titleEn)
+                val rRu = normKey(rel.titleRu)
+                (rEn.isNotEmpty() && (cEn == rEn || cEn.contains(rEn) || rEn.contains(cEn))) ||
+                    (rRu.isNotEmpty() && (cRu == rRu || cRu.contains(rRu) || rRu.contains(cRu)))
+            }
+        if (libHit != null && libHit.id > 0L) {
+            val full = fetchReleaseDetails(libHit.id)
+            if (full != null) {
+                return@withContext (full.copy(anizoneSlug = rel.anizoneSlug ?: full.anizoneSlug) to null)
+            }
+        }
+        // Fallback: playable directly via AniZone (ENG Dub / Original)
+        val count = (rel.episodesCount ?: 12).coerceIn(1, 200)
+        val virtualEps = (1..count).map { n -> EpisodeStream(n, null, null, null, null) }
+        val slug = rel.anizoneSlug ?: AniZoneApi.findSlug(rel.titleEn, rel.titleRu)
+        rel.copy(episodes = rel.episodes.ifEmpty { virtualEps }, anizoneSlug = slug) to "eng_sub"
     }
 
     suspend fun fetchSubtitles(url: String): List<SubtitleCue> = withContext(Dispatchers.IO) {

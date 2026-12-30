@@ -387,8 +387,8 @@ fun SettingsScreen(
                             ) {
                                 Text(if (scanning) "Поиск..." else "Найти ПК в Wi-Fi сети", color = pal.accentFg)
                             }
-                            if (syncNotice != null) {
-                                Text(syncNotice!!, color = pal.success, fontSize = 12.sp)
+                            syncNotice?.let { notice ->
+                                Text(notice, color = pal.success, fontSize = 12.sp)
                             }
                             peers.forEach { p ->
                                 Row(
@@ -413,8 +413,9 @@ fun SettingsScreen(
                                                     syncState,
                                                 )
                                                 res.onSuccess { merged ->
-                                                    syncNotice = "Синхронизировано с ${p.deviceName}"
-                                                    onSynced(merged, syncNotice!!)
+                                                    val msg = "Синхронизировано с ${p.deviceName}"
+                                                    syncNotice = msg
+                                                    onSynced(merged, msg)
                                                 }.onFailure { err ->
                                                     syncNotice = "Ошибка: ${err.message}"
                                                 }
@@ -439,8 +440,9 @@ fun SettingsScreen(
                                         scope.launch {
                                             val res = LanSyncManager.syncWithPeer(context, manualUrl, syncState)
                                             res.onSuccess { merged ->
-                                                syncNotice = "Синхронизация завершена"
-                                                onSynced(merged, syncNotice!!)
+                                                val msg = "Синхронизация завершена"
+                                                syncNotice = msg
+                                                onSynced(merged, msg)
                                             }.onFailure { err ->
                                                 syncNotice = "Ошибка: ${err.message}"
                                             }

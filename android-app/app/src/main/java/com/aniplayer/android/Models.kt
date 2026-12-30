@@ -99,6 +99,8 @@ data class AnimeRelease(
     val genres: List<String> = emptyList(),
     val episodesCount: Int? = null,
     val episodes: List<EpisodeStream> = emptyList(),
+    val anizoneSlug: String? = null,
+    val source: String = "aniliberty",
 )
 
 data class EpisodeStream(

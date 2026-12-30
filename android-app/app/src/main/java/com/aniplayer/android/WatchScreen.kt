@@ -111,7 +111,7 @@ fun WatchScreen(
     var asrCompletedKey by remember { mutableStateOf<String?>(null) }
     var subCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var activeSubText by remember { mutableStateOf("") }
-    var anizoneSlug by remember(release.id) { mutableStateOf<String?>(null) }
+    var anizoneSlug by remember(release.id) { mutableStateOf(release.anizoneSlug) }
     var anizoneStream by remember { mutableStateOf<AniZoneStream?>(null) }
     var streamNotice by remember { mutableStateOf<String?>(null) }
     var asrRunning by remember { mutableStateOf(false) }
@@ -528,7 +528,8 @@ fun WatchScreen(
             }
 
             // Compact floating toast pill inside video (e.g. after triple-tap save)
-            if (floatingToast != null) {
+            val toastMsg = floatingToast
+            if (toastMsg != null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -539,7 +540,7 @@ fun WatchScreen(
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        floatingToast!!,
+                        toastMsg,
                         color = pal.text,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -548,7 +549,8 @@ fun WatchScreen(
             }
 
             // Floating word + full sentence translation popover INSIDE the video frame (long-press on word)
-            if (tappedWord != null) {
+            val activeTappedWord = tappedWord
+            if (activeTappedWord != null) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -571,7 +573,7 @@ fun WatchScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                tappedWord!!,
+                                activeTappedWord,
                                 color = pal.text,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
@@ -593,14 +595,14 @@ fun WatchScreen(
                                 .background(pal.accent)
                                 .clickable {
                                     onSaveWordToVocab(
-                                        tappedWord!!,
+                                        activeTappedWord,
                                         tappedWordTr.orEmpty(),
                                         tappedContext,
                                         tappedSentenceTr.orEmpty(),
                                         currentEp?.number ?: 1,
                                         (currentPosSec * 1000.0).toLong(),
                                     )
-                                    floatingToast = "Добавлено в словарь: ${tappedWord!!}"
+                                    floatingToast = "Добавлено в словарь: $activeTappedWord"
                                 }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
@@ -849,8 +851,9 @@ fun WatchScreen(
                             }
                         }
                         streamNotice?.let { Text(it, color = pal.warning, fontSize = 12.sp) }
-                        if (asrRunning && asrStatus != null) {
-                            Text(asrStatus!!, color = pal.accent, fontSize = 12.sp)
+                        val liveAsr = asrStatus
+                        if (asrRunning && liveAsr != null) {
+                            Text(liveAsr, color = pal.accent, fontSize = 12.sp)
                         }
                         dlStatus?.let { Text(it, color = pal.success, fontSize = 12.sp) }
                     }
