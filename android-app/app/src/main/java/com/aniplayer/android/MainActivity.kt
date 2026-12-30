@@ -78,6 +78,13 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
 
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     val pal = remember(settings.theme) { Palette.forTheme(settings.theme) }
+    val act = context as? android.app.Activity
+    LaunchedEffect(pal.isLight, act) {
+        val win = act?.window ?: return@LaunchedEffect
+        val ctrl = WindowCompat.getInsetsController(win, win.decorView)
+        ctrl.isAppearanceLightStatusBars = pal.isLight
+        ctrl.isAppearanceLightNavigationBars = pal.isLight
+    }
 
     var tab by remember { mutableIntStateOf(0) }
     var state by remember { mutableStateOf(LanSyncManager.loadLocalState(context)) }
@@ -255,48 +262,59 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
 
         Scaffold(
             containerColor = pal.bg,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(pal.surface)
+                        .navigationBarsPadding()
+                ) {
                     HorizontalDivider(color = pal.border, thickness = 1.dp)
-                    NavigationBar(
-                        containerColor = pal.surface,
-                        tonalElevation = 0.dp,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val navColors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = pal.accent,
-                            selectedTextColor = pal.accent,
-                            unselectedIconColor = pal.mutedDim,
-                            unselectedTextColor = pal.mutedDim,
-                            indicatorColor = pal.surface2,
+                        val tabs = listOf(
+                            Triple(0, Icons.Default.Home, "Главная"),
+                            Triple(1, Icons.Default.Bookmark, "Библиотека"),
+                            Triple(2, Icons.Default.School, "Обучение"),
+                            Triple(3, Icons.Default.Settings, "Настройки"),
                         )
-                        NavigationBarItem(
-                            selected = tab == 0,
-                            onClick = { tab = 0; searchOpen = false },
-                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                            label = { Text("Главная", fontSize = 11.sp) },
-                            colors = navColors,
-                        )
-                        NavigationBarItem(
-                            selected = tab == 1,
-                            onClick = { tab = 1; searchOpen = false },
-                            icon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
-                            label = { Text("Библиотека", fontSize = 11.sp) },
-                            colors = navColors,
-                        )
-                        NavigationBarItem(
-                            selected = tab == 2,
-                            onClick = { tab = 2; searchOpen = false },
-                            icon = { Icon(Icons.Default.School, contentDescription = null) },
-                            label = { Text("Обучение", fontSize = 11.sp) },
-                            colors = navColors,
-                        )
-                        NavigationBarItem(
-                            selected = tab == 3,
-                            onClick = { tab = 3; searchOpen = false },
-                            icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                            label = { Text("Настройки", fontSize = 11.sp) },
-                            colors = navColors,
-                        )
+                        tabs.forEach { (idx, icon, label) ->
+                            val selected = tab == idx && !searchOpen
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clickable { tab = idx; searchOpen = false },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(22.dp)
+                                        .height(2.dp)
+                                        .background(if (selected) pal.accent else Color.Transparent)
+                                )
+                                Spacer(Modifier.height(5.dp))
+                                Icon(
+                                    icon,
+                                    contentDescription = label,
+                                    tint = if (selected) pal.accent else pal.mutedDim,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    label,
+                                    color = if (selected) pal.text else pal.mutedDim,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -404,6 +422,38 @@ private fun formatRemainingMin(timeSec: Double, durSec: Double): String {
 }
 
 @Composable
+private fun SectionHeader(pal: Palette, title: String, subtitle: String? = null) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(17.dp)
+                    .background(pal.accent)
+            )
+            Text(
+                title,
+                color = pal.text,
+                fontSize = 16.5.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Text(subtitle, color = pal.mutedDim, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
 private fun HomeMobileScreen(
     pal: Palette,
     loading: Boolean,
@@ -414,21 +464,24 @@ private fun HomeMobileScreen(
     onOpenRelease: (AnimeRelease) -> Unit,
     onResumeHistory: (HistoryItem) -> Unit,
 ) {
-    val shape = RoundedCornerShape(4.dp)
-    val hero = releases.firstOrNull()
+    val cardShape = RoundedCornerShape(8.dp)
+    val chipShape = RoundedCornerShape(5.dp)
+    val heroList = remember(releases) { releases.take(5) }
+    var heroIdx by remember(releases) { mutableIntStateOf(0) }
+    val hero = heroList.getOrNull(heroIdx) ?: releases.firstOrNull()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(pal.bg),
-        contentPadding = PaddingValues(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
+        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
-        // Full-bleed Cinema Hero (edge-to-edge under status bar, just like PC Cinema Hero!)
+        // Full-bleed Cinema Hero matching Desktop DESIGN.md
         if (hero != null) {
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(356.dp)
+                        .height(412.dp)
                         .clickable { onOpenRelease(hero) }
                 ) {
                     AsyncImage(
@@ -437,21 +490,22 @@ private fun HomeMobileScreen(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().background(pal.surface2),
                     )
-                    // Neutral dark scrim from transparent to pal.bg (no hue gradients — U17 compliant)
+                    // Deep cinematic scrim (neutral black -> pal.bg)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0.0f to Color.Black.copy(alpha = 0.45f),
-                                    0.42f to Color.Black.copy(alpha = 0.15f),
-                                    0.78f to pal.bg.copy(alpha = 0.88f),
+                                    0.0f to Color.Black.copy(alpha = 0.62f),
+                                    0.32f to Color.Black.copy(alpha = 0.14f),
+                                    0.64f to pal.bg.copy(alpha = 0.72f),
+                                    0.88f to pal.bg.copy(alpha = 0.96f),
                                     1.0f to pal.bg,
                                 )
                             )
                     )
 
-                    // Floating top bar over Hero (respecting status bar insets!)
+                    // Floating top bar over Hero
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -460,17 +514,29 @@ private fun HomeMobileScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            "AniPlayer",
-                            color = Color.White,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(pal.accent)
+                            )
+                            Text(
+                                "AniPlayer",
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.3).sp,
+                            )
+                        }
                         Box(
                             Modifier
-                                .clip(shape)
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(Color.Black.copy(alpha = 0.52f))
+                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(7.dp))
                                 .clickable(onClick = onSearchClick)
                                 .padding(horizontal = 12.dp, vertical = 7.dp)
                         ) {
@@ -481,10 +547,10 @@ private fun HomeMobileScreen(
                                 Icon(
                                     Icons.Default.Search,
                                     contentDescription = "Поиск",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(15.dp),
                                 )
-                                Text("Поиск", color = Color.White, fontSize = 13.sp)
+                                Text("Поиск", color = Color.White.copy(alpha = 0.92f), fontSize = 12.5.sp)
                             }
                         }
                     }
@@ -500,20 +566,42 @@ private fun HomeMobileScreen(
                         Text(
                             hero.titleRu,
                             color = pal.text,
-                            fontSize = 22.sp,
+                            fontSize = 23.sp,
+                            lineHeight = 27.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            hero.year?.let { Text("$it", color = pal.muted, fontSize = 12.sp) }
-                            hero.type?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
-                            hero.episodesCount?.let { Text("$it серий", color = pal.muted, fontSize = 12.sp) }
+                        val metaLine = listOfNotNull(
+                            hero.year?.toString(),
+                            hero.type,
+                            hero.episodesCount?.let { "$it серий" },
+                        ).joinToString("  •  ")
+                        if (metaLine.isNotEmpty()) {
+                            Text(metaLine, color = pal.muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                        if (hero.genres.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            ) {
+                                hero.genres.take(3).forEach { g ->
+                                    Box(
+                                        Modifier
+                                            .clip(chipShape)
+                                            .background(pal.surface.copy(alpha = 0.78f))
+                                            .border(1.dp, pal.borderStrong, chipShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(g, color = pal.muted, fontSize = 11.sp)
+                                    }
+                                }
+                            }
                         }
                         if (hero.description.isNotBlank()) {
                             Text(
                                 hero.description,
-                                color = pal.muted,
+                                color = pal.muted.copy(alpha = 0.9f),
                                 fontSize = 12.5.sp,
                                 lineHeight = 17.sp,
                                 maxLines = 2,
@@ -521,25 +609,46 @@ private fun HomeMobileScreen(
                             )
                         }
                         Spacer(Modifier.height(2.dp))
-                        Button(
-                            onClick = { onOpenRelease(hero) },
-                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
-                            shape = shape,
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                tint = pal.accentFg,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                "Смотреть",
-                                color = pal.accentFg,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            Button(
+                                onClick = { onOpenRelease(hero) },
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = pal.accentFg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "Смотреть",
+                                    color = pal.accentFg,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (heroList.size > 1) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    heroList.indices.forEach { i ->
+                                        val act = i == heroIdx
+                                        Box(
+                                            Modifier
+                                                .width(if (act) 20.dp else 7.dp)
+                                                .height(5.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(if (act) pal.accent else pal.borderStrong)
+                                                .clickable { heroIdx = i }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -554,7 +663,7 @@ private fun HomeMobileScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("AniPlayer", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("AniPlayer", color = pal.text, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     IconButton(onClick = onSearchClick) {
                         Icon(Icons.Default.Search, contentDescription = "Поиск", tint = pal.text)
                     }
@@ -562,17 +671,11 @@ private fun HomeMobileScreen(
             }
         }
 
-        // Continue Watching horizontal rail (borderless cinema landscape thumbnails)
+        // Continue Watching horizontal rail
         if (history.isNotEmpty()) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Продолжить просмотр",
-                        color = pal.text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(pal, "Продолжить просмотр", "${history.size}")
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -582,15 +685,16 @@ private fun HomeMobileScreen(
                             val remTxt = formatRemainingMin(h.time, h.duration)
                             Column(
                                 modifier = Modifier
-                                    .width(164.dp)
+                                    .width(174.dp)
                                     .clickable { onResumeHistory(h) },
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Box(
                                     Modifier
                                         .fillMaxWidth()
-                                        .height(94.dp)
-                                        .clip(shape)
+                                        .height(98.dp)
+                                        .clip(cardShape)
+                                        .border(1.dp, pal.border, cardShape)
                                         .background(pal.surface2)
                                 ) {
                                     AsyncImage(
@@ -601,10 +705,41 @@ private fun HomeMobileScreen(
                                     )
                                     Box(
                                         Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.25f))
+                                    )
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.Center)
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(17.dp))
+                                            .background(Color.Black.copy(alpha = 0.62f))
+                                            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(17.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 6.dp, bottom = 7.dp)
+                                            .clip(chipShape)
+                                            .background(Color.Black.copy(alpha = 0.72f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("С${h.episode}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    Box(
+                                        Modifier
                                             .align(Alignment.BottomStart)
                                             .fillMaxWidth()
                                             .height(3.dp)
-                                            .background(Color.Black.copy(alpha = 0.6f))
+                                            .background(Color.Black.copy(alpha = 0.65f))
                                     ) {
                                         if (frac > 0.01f) {
                                             Box(
@@ -619,17 +754,18 @@ private fun HomeMobileScreen(
                                 Text(
                                     h.title,
                                     color = pal.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.8.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("Серия ${h.episode}", color = pal.muted, fontSize = 11.5.sp)
-                                    if (remTxt.isNotEmpty()) {
-                                        Text(remTxt, color = pal.mutedDim, fontSize = 11.5.sp)
-                                    }
-                                }
+                                Text(
+                                    if (remTxt.isNotEmpty()) "Серия ${h.episode} • $remTxt" else "Серия ${h.episode}",
+                                    color = pal.muted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -637,14 +773,12 @@ private fun HomeMobileScreen(
             }
         }
 
-        // Latest releases — clean borderless 2:3 cinema posters (no boxy borders!)
+        // Latest releases — Desktop-style 2:3 cinema posters with hairline border & episode badge
         item {
-            Text(
+            SectionHeader(
+                pal,
                 "Новинки",
-                color = pal.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 16.dp),
+                if (releases.size > 1) "${releases.size} тайтлов" else null,
             )
         }
 
@@ -664,7 +798,7 @@ private fun HomeMobileScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text("Не удалось загрузить каталог. Проверьте интернет.", color = pal.muted, fontSize = 13.sp)
-                    OutlinedButton(onClick = onRetry, shape = shape) {
+                    OutlinedButton(onClick = onRetry, shape = cardShape) {
                         Text("Повторить", color = pal.text)
                     }
                 }
@@ -682,26 +816,46 @@ private fun HomeMobileScreen(
                                 .clickable { onOpenRelease(rel) },
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            AsyncImage(
-                                model = rel.posterUrl,
-                                contentDescription = rel.titleRu,
-                                contentScale = ContentScale.Crop,
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(2f / 3f)
-                                    .clip(shape)
-                                    .background(pal.surface2),
-                            )
+                                    .clip(cardShape)
+                                    .border(1.dp, pal.border, cardShape)
+                                    .background(pal.surface2)
+                            ) {
+                                AsyncImage(
+                                    model = rel.posterUrl,
+                                    contentDescription = rel.titleRu,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                rel.episodesCount?.let { eps ->
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(6.dp)
+                                            .clip(chipShape)
+                                            .background(Color.Black.copy(alpha = 0.74f))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.14f), chipShape)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("$eps эп.", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                            }
                             Text(
                                 rel.titleRu,
                                 color = pal.text,
                                 fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
+                                lineHeight = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            rel.year?.let {
-                                Text("$it", color = pal.mutedDim, fontSize = 11.5.sp)
+                            val cardMeta = listOfNotNull(rel.year?.toString(), rel.type).joinToString(" • ")
+                            if (cardMeta.isNotEmpty()) {
+                                Text(cardMeta, color = pal.mutedDim, fontSize = 11.sp)
                             }
                         }
                     }
