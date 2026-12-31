@@ -21,6 +21,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 static std::atomic<bool> g_abort_requested{false};
+static std::atomic<int> g_last_enc_calls{0};
 static std::mutex g_perf_mask_mu;
 static bool g_perf_mask_inited = false;
 static cpu_set_t g_perf_cpu_mask;
@@ -75,7 +76,9 @@ static void init_perf_cpu_mask_locked() {
         }
         g_perf_cpu_count = fallback;
     } else {
-        g_perf_cpu_count = std::max(2, std::min(6, count));
+        // Leave 1 BIG/MID core free when >=5 perf cores exist so ExoPlayer/UI/AudioFlinger never preempt ggml_barrier!
+        int optimal = (count >= 5) ? (count - 1) : count;
+        g_perf_cpu_count = std::max(2, std::min(4, optimal));
     }
     LOGI("Detected %d BIG/MID performance cores out of %ld total (min=%ldkHz max=%ldkHz)",
          g_perf_cpu_count, n_cpus, min_f == LONG_MAX ? 0L : min_f, max_f);
@@ -223,8 +226,13 @@ Java_com_aniplayer_android_WhisperNative_nativeGetLastTimings(
         auto* ctx = reinterpret_cast<whisper_context*>(ctx_ptr);
         whisper_timings* t = whisper_get_timings(ctx);
         if (!t) return env->NewStringUTF("");
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "enc %.1fs", t->encode_ms / 1000.0f);
+        int enc_calls = g_last_enc_calls.load(std::memory_order_relaxed);
+        char buf[128];
+        if (enc_calls > 1) {
+            std::snprintf(buf, sizeof(buf), "enc %.1fs×%d · dec %.0fms/t", t->encode_ms / 1000.0f, enc_calls, t->decode_ms);
+        } else {
+            std::snprintf(buf, sizeof(buf), "enc %.1fs · dec %.0fms/t", t->encode_ms / 1000.0f, t->decode_ms);
+        }
         delete t; // whisper_get_timings allocates via new
         return env->NewStringUTF(buf);
     } catch (...) {
@@ -358,6 +366,7 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
 
         whisper_reset_timings(ctx);
         int rc = whisper_full(ctx, params, pcm.data(), static_cast<int>(pcm.size()));
+        g_last_enc_calls.store(run_state.encoder_calls, std::memory_order_relaxed);
 
         if (had_prev_mask) {
             sched_setaffinity(0, sizeof(prev_mask), &prev_mask);

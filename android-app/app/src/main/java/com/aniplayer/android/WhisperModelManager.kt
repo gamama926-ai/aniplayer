@@ -425,7 +425,7 @@ object WhisperModelManager {
                     android.os.Process.getThreadPriority(android.os.Process.myTid())
                 }.getOrDefault(android.os.Process.THREAD_PRIORITY_DEFAULT)
                 runCatching {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE)
                 }
                 try {
                     if (invalidateCachedCtx || (cachedCtxPtr != 0L && cachedModelPath != modelPath)) {

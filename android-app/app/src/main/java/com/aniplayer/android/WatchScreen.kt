@@ -1863,6 +1863,7 @@ fun WatchScreen(
                     // AI Whisper subtitle track is ALWAYS selectable (even in advance before stream loads)
                     val aiLabel = when {
                         activeModel == null -> "ИИ Whisper (нет модели)"
+                        asrRunning && aiSubCues.isNotEmpty() -> "ИИ Whisper • $asrLangBadge (${aiSubCues.size})..."
                         asrRunning -> "ИИ Whisper • $asrLangBadge • ..."
                         aiSubCues.isNotEmpty() -> "ИИ Whisper • $asrLangBadge (${aiSubCues.size})"
                         else -> "ИИ Whisper • $asrLangBadge"
