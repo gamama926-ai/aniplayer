@@ -32,6 +32,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -215,13 +217,19 @@ fun WatchScreen(
     // Resolve external stream (KAA -> ENG Proxy -> AniZone) when ENG/Original is selected OR when RU Dub episode is missing on AniLibria!
     val ruUrlForCurrentEp = currentEp?.urlForQuality(selectedQuality)
     val needsExternalStream = offlineFilePath == null && (audioMode != "ru_dub" || ruUrlForCurrentEp == null)
+    var streamResolving by remember(release.id, currentEpNum, audioMode) { mutableStateOf(needsExternalStream) }
     LaunchedEffect(release.id, currentEpNum, needsExternalStream, audioMode, settings.engProxyUrl) {
-        if (offlineFilePath != null) return@LaunchedEffect
+        if (offlineFilePath != null) {
+            streamResolving = false
+            return@LaunchedEffect
+        }
         if (!needsExternalStream) {
+            streamResolving = false
             anizoneStream = null
             streamViaProxy = false
             subTracks = emptyList()
             selectedSubIdx = -1
+            if (!aiSubSelected) subCues = emptyList()
             streamNotice = null
             return@LaunchedEffect
         }
@@ -230,6 +238,7 @@ fun WatchScreen(
         if (pre != null && pre.first == currentEpNum) {
             val st = pre.second
             anizoneStream = st
+            streamResolving = false
             subTracks = st.subtitles
             streamNotice = if (audioMode == "ru_dub") "На AniLibria нет серии $currentEpNum — включён резервный поток (KAA)" else null
             preloadedNextEp = null
@@ -240,17 +249,22 @@ fun WatchScreen(
                 selectedSubIdx = defIdx
                 if (defIdx >= 0) {
                     st.subtitles[defIdx].url?.let { u ->
-                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
+                        val cues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
+                        if (!aiSubSelected && selectedSubIdx == defIdx) subCues = cues
                     }
+                } else {
+                    subCues = emptyList()
                 }
             }
             return@LaunchedEffect
         }
-        // Clear previous episode/mode stream immediately so ASR never transcribes a stale URL!
+        // Clear previous episode/mode stream immediately & mark resolving so ASR NEVER transcribes RU fallback mid-lookup!
+        streamResolving = true
         anizoneStream = null
         streamViaProxy = false
         subTracks = emptyList()
         selectedSubIdx = -1
+        if (!aiSubSelected) subCues = emptyList()
         streamNotice = if (audioMode == "ru_dub") {
             "На AniLibria нет серии $currentEpNum — ищу на KAA..."
         } else {
@@ -342,12 +356,17 @@ fun WatchScreen(
                 selectedSubIdx = defIdx
                 if (defIdx >= 0) {
                     st.subtitles[defIdx].url?.let { u ->
-                        subCues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
+                        val cues = AniZoneApi.fetchSubtitlesWithReferer(u, st.referer.ifBlank { AniZoneApi.REFERER })
+                        if (!aiSubSelected && selectedSubIdx == defIdx) subCues = cues
                     }
+                } else {
+                    subCues = emptyList()
                 }
             }
+            streamResolving = false
         }.onFailure { err ->
             anizoneStream = null
+            streamResolving = false
             streamNotice = if (audioMode != "ru_dub" && ruUrlForCurrentEp != null) {
                 "Серия $currentEpNum не найдена на KAA — включён резервный поток (AniLibria)"
             } else {
@@ -356,10 +375,9 @@ fun WatchScreen(
         }
     }
 
-    // Background subtitle track loader: always loads external API subtitles alongside Whisper
-    // even when video comes from KAA or AniLibria (which don't include subtitle tracks).
-    LaunchedEffect(release.id, currentEpNum, settings.engProxyUrl, anizoneStream) {
-        if (offlineFilePath != null || settings.engProxyUrl.isBlank()) return@LaunchedEffect
+    // Background subtitle track loader: runs after stream resolution finishes so it never races or gets wiped
+    LaunchedEffect(release.id, currentEpNum, settings.engProxyUrl, anizoneStream, streamResolving) {
+        if (offlineFilePath != null || streamResolving || settings.engProxyUrl.isBlank()) return@LaunchedEffect
         if (subTracks.isNotEmpty()) return@LaunchedEffect
         val fetched = EngProxyApi.fetchSubtitlesForEpisode(
             proxyBaseUrl = settings.engProxyUrl,
@@ -376,24 +394,29 @@ fun WatchScreen(
                 }.takeIf { it >= 0 } ?: 0
                 selectedSubIdx = defIdx
                 fetched[defIdx].url?.let { u ->
-                    subCues = AniZoneApi.fetchSubtitlesWithReferer(u, anizoneStream?.referer?.ifBlank { AniZoneApi.REFERER } ?: AniZoneApi.REFERER)
+                    val cues = AniZoneApi.fetchSubtitlesWithReferer(u, anizoneStream?.referer?.ifBlank { AniZoneApi.REFERER } ?: AniZoneApi.REFERER)
+                    if (!aiSubSelected && selectedSubIdx == defIdx) subCues = cues
                 }
             }
         }
     }
 
-    // Active playback URL with automatic cross-API fallback (KAA/Proxy <-> AniLibria)
+    // Active playback URL: NEVER fall back to RU Dub while an ENG/JP external stream is still resolving!
     val usingExternalStream = offlineFilePath == null && anizoneStream != null && (audioMode != "ru_dub" || ruUrlForCurrentEp == null)
     val activeUrl: String? = when {
         offlineFilePath != null -> offlineFilePath
+        streamResolving -> null
         usingExternalStream -> anizoneStream?.masterUrl
         else -> ruUrlForCurrentEp
     }
     var asrLangPref by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
     val effectiveAsrLang = if (asrLangPref == "auto") {
-        when (audioMode) {
-            "eng_dub" -> "en"
-            "eng_sub" -> "ja"
+        when {
+            usingExternalStream && audioMode == "eng_dub" -> "en"
+            usingExternalStream && audioMode == "eng_sub" -> "ja"
+            !usingExternalStream && offlineFilePath == null -> "ru"
+            audioMode == "eng_dub" -> "en"
+            audioMode == "eng_sub" -> "ja"
             else -> "ru"
         }
     } else {
@@ -409,8 +432,8 @@ fun WatchScreen(
         if (settings.whisperTranslateToEn && effectiveAsrLang != "en") "$src → EN" else src
     }
     val activeReferer: String? = if (usingExternalStream) anizoneStream?.referer else null
-    val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}_${effectiveAsrLang}_${if (settings.whisperTranslateToEn) "tr" else "orig"}"
-    val latestAsrCacheKey by rememberUpdatedState(asrCacheKey)
+    val activeModelIdForCache = WhisperModelManager.activeDownloadedModel(context)?.id ?: "none"
+    val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}_${effectiveAsrLang}_${if (settings.whisperTranslateToEn) "tr" else "orig"}_${activeModelIdForCache}"
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
 
     // Sync live UI state from background AsrForegroundService (survives app minimize / PiP / rotation)
@@ -428,8 +451,9 @@ fun WatchScreen(
             if (asrBgState.completedKey == asrCacheKey) {
                 asrCompletedKey = asrCacheKey
             }
-        } else if (asrRunning && asrBgState.cacheKey != asrCacheKey) {
+        } else {
             asrRunning = false
+            asrStatus = null
         }
     }
 
@@ -590,7 +614,9 @@ fun WatchScreen(
     }
 
     // Track position, active subtitle cue, auto-skip OP/ED, and periodic progress save
-    LaunchedEffect(player, currentEp, subCues, subEnabled, settings.subOffsetMs, settings.autoSkipOpEd) {
+    val latestSubCues by rememberUpdatedState(subCues)
+    val latestSubEnabled by rememberUpdatedState(subEnabled)
+    LaunchedEffect(player, currentEp, settings.subOffsetMs, settings.autoSkipOpEd) {
         var tick = 0
         while (true) {
             val posMs = player.currentPosition.coerceAtLeast(0L)
@@ -598,9 +624,10 @@ fun WatchScreen(
             currentPosSec = posMs / 1000.0
             if (durMs > 0L) durationSec = durMs / 1000.0
 
-            if (subEnabled && subCues.isNotEmpty()) {
+            val cuesNow = latestSubCues
+            if (latestSubEnabled && cuesNow.isNotEmpty()) {
                 val adj = posMs + settings.subOffsetMs
-                activeSubText = subCues
+                activeSubText = cuesNow
                     .filter { adj in it.startMs..it.endMs }
                     .take(2)
                     .joinToString("\n") { it.text }
@@ -624,7 +651,7 @@ fun WatchScreen(
 
             // Save progress every 5 seconds (50 ticks * 100ms)
             if (tick % 50 == 0 && currentEp != null && currentPosSec > 2.0) {
-                onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
+                latestSaveProgress(currentEp.number, latestAudioMode, currentPosSec, durationSec)
             }
             tick++
             delay(100)
@@ -1076,7 +1103,7 @@ fun WatchScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             tokens.forEach { rawTok ->
-                                val clean = rawTok.trim { !it.isLetterOrDigit() && it != '\'' && it != '-' }
+                                val clean = rawTok.trim { !it.isLetterOrDigit() && it != '\'' && it != '-' }.trim('\'', '-')
                                 Text(
                                     text = rawTok,
                                     color = Color.White,
@@ -1084,7 +1111,7 @@ fun WatchScreen(
                                     fontWeight = FontWeight.Medium,
                                     textAlign = TextAlign.Center,
                                     style = subShadowStyle,
-                                    modifier = Modifier.pointerInput(clean, activeSubText) {
+                                    modifier = Modifier.pointerInput(clean, activeSubText, isInPip) {
                                         if (clean.isEmpty() || isInPip) return@pointerInput
                                         detectTapGestures(
                                             onLongPress = {
@@ -1095,8 +1122,16 @@ fun WatchScreen(
                                                 tappedSentenceTr = null
                                                 tappedContext = sentenceNow
                                                 scope.launch {
-                                                    tappedWordTr = AnimeApi.translateWord(clean)
-                                                    tappedSentenceTr = AnimeApi.translateWord(sentenceNow)
+                                                    val (wTr, sTr) = coroutineScope {
+                                                        val d1 = async { AnimeApi.translateWord(clean) }
+                                                        val d2 = async { AnimeApi.translateWord(sentenceNow) }
+                                                        d1.await() to d2.await()
+                                                    }
+                                                    // Guard against stale async completion overwriting a newer long-press
+                                                    if (tappedWord == clean && tappedContext == sentenceNow) {
+                                                        tappedWordTr = wTr.ifBlank { "Не удалось перевести" }
+                                                        tappedSentenceTr = sTr
+                                                    }
                                                 }
                                             },
                                             onTap = {
@@ -1113,11 +1148,14 @@ fun WatchScreen(
                                                     val sentenceNow = activeSubText
                                                     val epNow = currentEp?.number ?: 1
                                                     val tsNow = (currentPosSec * 1000.0).toLong()
-                                                    floatingToast = "Добавлено в словарь: $clean"
                                                     scope.launch {
-                                                        val wTr = AnimeApi.translateWord(clean)
-                                                        val sTr = AnimeApi.translateWord(sentenceNow)
+                                                        val (wTr, sTr) = coroutineScope {
+                                                            val d1 = async { AnimeApi.translateWord(clean) }
+                                                            val d2 = async { AnimeApi.translateWord(sentenceNow) }
+                                                            d1.await() to d2.await()
+                                                        }
                                                         onSaveWordToVocab(clean, wTr, sentenceNow, sTr, epNow, tsNow)
+                                                        floatingToast = if (wTr.isNotBlank()) "В словарь: $clean — $wTr" else "Добавлено в словарь: $clean"
                                                     }
                                                 }
                                             },
@@ -1993,13 +2031,14 @@ fun WatchScreen(
                         ) {
                             Button(
                                 onClick = {
+                                    val isRerun = aiSubCues.isNotEmpty() || asrCompletedKey == asrCacheKey
                                     val wasSelected = aiSubSelected
                                     aiSubSelected = true
                                     selectedSubIdx = -1
                                     subEnabled = true
-                                    // Avoid double-triggering LaunchedEffect when transitioning false -> true
-                                    if (wasSelected) {
-                                        runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty() || asrCompletedKey == asrCacheKey)
+                                    // Always trigger on explicit Перераспознать; avoid double-trigger only on fresh false -> true
+                                    if (wasSelected || isRerun) {
+                                        runWhisperAsr(forceRefresh = isRerun)
                                     }
                                 },
                                 enabled = !asrRunning,
@@ -2029,7 +2068,7 @@ fun WatchScreen(
                                     color = if (asrRunning) pal.muted else pal.accentFg,
                                 )
                             }
-                            if (asrRunning) {
+                            if (asrRunning || asrBgState.running) {
                                 OutlinedButton(
                                     onClick = { AsrSessionManager.cancel(context) },
                                     shape = shape,

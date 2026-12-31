@@ -106,9 +106,56 @@ object WhisperModelManager {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val asrDispatcher = Dispatchers.IO.limitedParallelism(1)
     private var cachedCtxPtr: Long = 0L
+    @Volatile
     private var cachedModelPath: String? = null
     @Volatile
     private var invalidateCachedCtx: Boolean = false
+
+    /**
+     * Frees the cached native whisper_context* immediately if no transcription is currently holding transcribeMutex.
+     * Called from MainActivity.onTrimMemory() and deleteModel() so large models (264-874 MB) don't cause LMK kills.
+     */
+    fun releaseCachedContextIfIdle() {
+        if (transcribeMutex.tryLock()) {
+            try {
+                if (cachedCtxPtr != 0L) {
+                    WhisperNative.nativeFreeContext(cachedCtxPtr)
+                    cachedCtxPtr = 0L
+                    cachedModelPath = null
+                }
+                invalidateCachedCtx = false
+            } finally {
+                transcribeMutex.unlock()
+            }
+        } else {
+            invalidateCachedCtx = true
+        }
+    }
+
+    /**
+     * Cleans up orphaned legacy Q5 models, removed Silero VAD model, and stale PCM temp files on startup.
+     */
+    fun cleanupLegacyModels(context: Context) {
+        runCatching {
+            val dir = modelsDir(context)
+            val legacyNames = listOf(
+                "ggml-tiny-q5_1.bin", "ggml-tiny-q5_1.bin.part",
+                "ggml-base-q5_1.bin", "ggml-base-q5_1.bin.part",
+                "ggml-small-q5_1.bin", "ggml-small-q5_1.bin.part",
+                "ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo-q5_0.bin.part",
+                "ggml-silero-v6.2.0.bin", "ggml-silero-v6.2.0.bin.part",
+            )
+            for (name in legacyNames) {
+                File(dir, name).takeIf { it.exists() }?.delete()
+            }
+            val now = System.currentTimeMillis()
+            context.cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.startsWith("asr_pcm_") || f.name.startsWith("asr_s1_") || f.name.startsWith("asr_s2_"))) {
+                    if (now - f.lastModified() > 3600_000L) f.delete()
+                }
+            }
+        }
+    }
 
     fun refreshDownloadedIds(context: Context): Set<String> {
         val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
@@ -165,8 +212,19 @@ object WhisperModelManager {
             downloadingId = spec.id,
             progress = 0f,
             statusText = "Загрузка ${spec.name} в фоне...",
+            isError = false,
         )
-        ModelDownloadService.start(context, spec.id)
+        runCatching {
+            ModelDownloadService.start(context, spec.id)
+        }.onFailure { err ->
+            android.util.Log.e("AniPlayerModelDL", "Failed to start ModelDownloadService", err)
+            _downloadState.value = _downloadState.value.copy(
+                downloadingId = null,
+                progress = 0f,
+                statusText = "Ошибка запуска загрузки: ${err.message}",
+                isError = true,
+            )
+        }
     }
 
     fun cancelBackgroundDownload(context: Context) {
@@ -184,12 +242,17 @@ object WhisperModelManager {
     fun deleteModel(context: Context, spec: WhisperModelSpec): Boolean {
         val f = modelFile(context, spec)
         if (cachedModelPath == f.absolutePath) {
-            invalidateCachedCtx = true
+            releaseCachedContextIfIdle()
         }
         val tmp = File(modelsDir(context), "${spec.fileName}.part")
         tmp.delete()
         val ok = f.delete()
         val ids = MODELS.filter { isDownloaded(context, it) }.map { it.id }.toSet()
+        // If deleted model was active, automatically point KEY_ACTIVE_MODEL to the first remaining downloaded model
+        if (getActiveModelId(context) == spec.id) {
+            val nextActive = MODELS.firstOrNull { it.id in ids }?.id ?: "tiny_q8"
+            setActiveModelId(context, nextActive)
+        }
         _downloadState.value = _downloadState.value.copy(
             statusText = "Удалена ${spec.name}",
             isError = false,
@@ -245,6 +308,7 @@ object WhisperModelManager {
                             spec.sizeMb.toLong() * 1024L * 1024L
                         }
                         var readTotal = if (isResume) existingBytes else 0L
+                        var lastUiEmitMs = 0L
                         val buf = ByteArray(64 * 1024)
                         body.byteStream().use { input ->
                             FileOutputStream(tmp, isResume).use { out ->
@@ -253,13 +317,17 @@ object WhisperModelManager {
                                     if (n < 0) break
                                     out.write(buf, 0, n)
                                     readTotal += n
-                                    val pct = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
-                                    _downloadState.value = _downloadState.value.copy(
-                                        downloadingId = spec.id,
-                                        progress = pct,
-                                        isError = false,
-                                    )
-                                    onProgress(pct)
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiEmitMs >= 150L) {
+                                        lastUiEmitMs = now
+                                        val pct = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                                        _downloadState.value = _downloadState.value.copy(
+                                            downloadingId = spec.id,
+                                            progress = pct,
+                                            isError = false,
+                                        )
+                                        onProgress(pct)
+                                    }
                                 }
                                 out.flush()
                             }
@@ -330,7 +398,7 @@ object WhisperModelManager {
         onPartialSrt: ((String) -> Unit)? = null,
     ): Result<String> = withContext(asrDispatcher) {
         val pcmFile = File(context.cacheDir, "asr_pcm_${mediaFilePath.hashCode()}_${System.nanoTime()}.raw")
-        runCatching {
+        try {
             if (!WhisperNative.isLoaded) {
                 error("Нативный движок whisper_jni не загружен в сборке")
             }
@@ -341,118 +409,138 @@ object WhisperModelManager {
             val totalSamples = AudioDecoder.decodeTo16kMonoPcm16File(
                 filePath = mediaFilePath,
                 outPcmFile = pcmFile,
+                isCancelled = { !coroutineContext.isActive },
                 onProgress = { p -> onStatus("Декодирование аудио: ${(p * 100).toInt()}%") },
             )
+            coroutineContext.ensureActive()
             if (totalSamples <= 0L) error("Аудиодорожка не найдена")
             onDecodedSamples?.invoke(totalSamples)
 
             val modelPath = modelFile(context, spec).absolutePath
 
-            transcribeMutex.withLock {
+            val srtResult = transcribeMutex.withLock {
                 coroutineContext.ensureActive()
                 WhisperNative.nativeResetCancel()
-
-                if (invalidateCachedCtx || (cachedCtxPtr != 0L && cachedModelPath != modelPath)) {
-                    if (cachedCtxPtr != 0L) {
-                        WhisperNative.nativeFreeContext(cachedCtxPtr)
-                        cachedCtxPtr = 0L
-                        cachedModelPath = null
-                    }
-                    invalidateCachedCtx = false
-                }
-                if (cachedCtxPtr == 0L) {
-                    onStatus("Загрузка модели ${spec.name}...")
-                    val ptr = WhisperNative.nativeInitContext(modelPath)
-                    if (ptr == 0L) error("Не удалось инициализировать модель ${spec.name}")
-                    cachedCtxPtr = ptr
-                    cachedModelPath = modelPath
-                }
-                val ctxPtr = cachedCtxPtr
-
+                val prevPrio = runCatching {
+                    android.os.Process.getThreadPriority(android.os.Process.myTid())
+                }.getOrDefault(android.os.Process.THREAD_PRIORITY_DEFAULT)
                 runCatching {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 }
-                val configuredLang = getAsrLang(context)
-                val lang = if (configuredLang == "auto" && !langOverride.isNullOrBlank()) {
-                    langOverride
-                } else {
-                    configuredLang
-                }
-                // Use all performance cores (e.g. 6 on Pixel Tensor G5/G6, 4-6 on Snapdragon), skipping 2 LITTLE cores
-                val cores = Runtime.getRuntime().availableProcessors()
-                val threads = (cores - 2).coerceIn(4, 6)
-                // Exact 30s Whisper encoder window (no Silero VAD overhead — ~15-25x realtime on ARM64 Q8_0!)
-                val chunkSamples = AudioDecoder.TARGET_RATE * 30
-                val rawBuf = ByteArray(chunkSamples * 2)
-                val reusableFloat = FloatArray(chunkSamples)
-                val fullSrt = StringBuilder()
-                var processedSamples = 0L
-                var cueIdx = startCueIndex.coerceAtLeast(1)
-                var speedLabel = ""
-
-                pcmFile.inputStream().buffered(65_536).use { inp ->
-                    while (processedSamples < totalSamples && coroutineContext.isActive) {
-                        val toReadSamples = minOf(chunkSamples.toLong(), totalSamples - processedSamples).toInt()
-                        val toReadBytes = toReadSamples * 2
-                        var readBytes = 0
-                        while (readBytes < toReadBytes) {
-                            val r = inp.read(rawBuf, readBytes, toReadBytes - readBytes)
-                            if (r <= 0) break
-                            readBytes += r
+                try {
+                    if (invalidateCachedCtx || (cachedCtxPtr != 0L && cachedModelPath != modelPath)) {
+                        if (cachedCtxPtr != 0L) {
+                            WhisperNative.nativeFreeContext(cachedCtxPtr)
+                            cachedCtxPtr = 0L
+                            cachedModelPath = null
                         }
-                        val gotSamples = readBytes / 2
-                        if (gotSamples <= 0) break
+                        invalidateCachedCtx = false
+                    }
+                    if (cachedCtxPtr == 0L) {
+                        onStatus("Загрузка модели ${spec.name}...")
+                        val ptr = WhisperNative.nativeInitContext(modelPath)
+                        if (ptr == 0L) error("Не удалось инициализировать модель ${spec.name}")
+                        cachedCtxPtr = ptr
+                        cachedModelPath = modelPath
+                    }
+                    val ctxPtr = cachedCtxPtr
+                    val configuredLang = getAsrLang(context)
+                    val lang = if (configuredLang == "auto" && !langOverride.isNullOrBlank()) {
+                        langOverride
+                    } else {
+                        configuredLang
+                    }
+                    // Exact BIG+MID performance core count (prevents LITTLE-core barrier stalls on 1+3+4 / 2+6 SoCs)
+                    val threads = WhisperNative.perfCoreCount()
+                    val chunkSamples = AudioDecoder.TARGET_RATE * 30
+                    val rawBuf = ByteArray(chunkSamples * 2)
+                    val reusableFloat = FloatArray(chunkSamples)
+                    val fullSrt = StringBuilder()
+                    var processedSamples = 0L
+                    var cueIdx = startCueIndex.coerceAtLeast(1)
+                    var speedLabel = ""
 
-                        val pcmFloat = if (gotSamples == chunkSamples) reusableFloat else FloatArray(gotSamples)
-                        var sumSq = 0.0
-                        for (i in 0 until gotSamples) {
-                            val lo = rawBuf[i * 2].toInt() and 0xFF
-                            val hi = rawBuf[i * 2 + 1].toInt()
-                            val v = ((hi shl 8) or lo) / 32768f
-                            pcmFloat[i] = v
-                            sumSq += (v * v).toDouble()
-                        }
-                        val rms = kotlin.math.sqrt(sumSq / gotSamples.toDouble())
-                        val offsetMs = baseOffsetMs + (processedSamples * 1000L) / AudioDecoder.TARGET_RATE
-                        val frac = (processedSamples.toFloat() / totalSamples.toFloat()).coerceIn(0f, 1f)
-                        val pct = (progressStartPct + (progressEndPct - progressStartPct) * frac).toInt().coerceIn(0, 99)
-                        runCatching { onStatus("Распознавание (${spec.name}): $pct%$speedLabel") }
+                    pcmFile.inputStream().buffered(65_536).use { inp ->
+                        while (processedSamples < totalSamples && coroutineContext.isActive) {
+                            val toReadSamples = minOf(chunkSamples.toLong(), totalSamples - processedSamples).toInt()
+                            val toReadBytes = toReadSamples * 2
+                            var readBytes = 0
+                            while (readBytes < toReadBytes) {
+                                val r = inp.read(rawBuf, readBytes, toReadBytes - readBytes)
+                                if (r <= 0) break
+                                readBytes += r
+                            }
+                            val gotSamples = readBytes / 2
+                            if (gotSamples <= 0) break
 
-                        // Skip pure silence chunks early before entering native code
-                        if (rms >= 0.008) {
-                            val t0 = System.nanoTime()
-                            val chunkSrt = runCatching {
-                                WhisperNative.transcribeChunk(
+                            val pcmFloat = if (gotSamples == chunkSamples) reusableFloat else FloatArray(gotSamples)
+                            // Compute max RMS across 1-second sub-windows so short quiet dialogue is NEVER skipped!
+                            val subWin = AudioDecoder.TARGET_RATE
+                            var maxSubRms = 0.0
+                            var subSumSq = 0.0
+                            var subCount = 0
+                            for (i in 0 until gotSamples) {
+                                val lo = rawBuf[i * 2].toInt() and 0xFF
+                                val hi = rawBuf[i * 2 + 1].toInt()
+                                val v = ((hi shl 8) or lo) / 32768f
+                                pcmFloat[i] = v
+                                subSumSq += (v * v).toDouble()
+                                subCount++
+                                if (subCount >= subWin || i == gotSamples - 1) {
+                                    val r = kotlin.math.sqrt(subSumSq / subCount.toDouble())
+                                    if (r > maxSubRms) maxSubRms = r
+                                    subSumSq = 0.0
+                                    subCount = 0
+                                }
+                            }
+                            val offsetMs = baseOffsetMs + (processedSamples * 1000L) / AudioDecoder.TARGET_RATE
+                            val frac = (processedSamples.toFloat() / totalSamples.toFloat()).coerceIn(0f, 1f)
+                            val pct = (progressStartPct + (progressEndPct - progressStartPct) * frac).toInt().coerceIn(0, 99)
+                            runCatching { onStatus("Распознавание (${spec.name}): $pct%$speedLabel") }
+
+                            // Skip only truly silent chunks (max 1s sub-window RMS < 0.005)
+                            if (maxSubRms >= 0.005) {
+                                val t0 = System.nanoTime()
+                                val chunkSrt = WhisperNative.transcribeChunk(
                                     ctxPtr = ctxPtr,
                                     samples = pcmFloat,
                                     offsetMs = offsetMs,
                                     startIndex = cueIdx,
                                     lang = lang,
-                                    translateToEn = translateToEn,
                                     threads = threads,
+                                    translateToEn = translateToEn,
                                 )
-                            }.getOrDefault("")
-                            if (!coroutineContext.isActive) break
-                            val chunkSec = ((System.nanoTime() - t0) / 1_000_000_000.0).coerceAtLeast(0.05)
-                            val audioSec = gotSamples.toDouble() / AudioDecoder.TARGET_RATE.toDouble()
-                            val rtf = audioSec / chunkSec
-                            val remAudioSec = (totalSamples - processedSamples - gotSamples).coerceAtLeast(0L).toDouble() / AudioDecoder.TARGET_RATE.toDouble()
-                            val etaSec = (remAudioSec / rtf.coerceAtLeast(0.1)).toInt()
-                            speedLabel = if (etaSec >= 5) " · ${"%.1f".format(rtf)}× · ~${etaSec}с" else " · ${"%.1f".format(rtf)}×"
-                            if (chunkSrt.isNotBlank()) {
-                                fullSrt.append(chunkSrt)
-                                cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
-                                runCatching { onPartialSrt?.invoke(fullSrt.toString()) }
+                                if (!coroutineContext.isActive) break
+                                val chunkSec = ((System.nanoTime() - t0) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val audioSec = gotSamples.toDouble() / AudioDecoder.TARGET_RATE.toDouble()
+                                val rtf = audioSec / chunkSec
+                                val remAudioSec = (totalSamples - processedSamples - gotSamples).coerceAtLeast(0L).toDouble() / AudioDecoder.TARGET_RATE.toDouble()
+                                val etaSec = (remAudioSec / rtf.coerceAtLeast(0.1)).toInt()
+                                val timings = runCatching { WhisperNative.nativeGetLastTimings(ctxPtr) }.getOrDefault("")
+                                val tPart = if (timings.isNotBlank()) " · ${threads}t · $timings" else " · ${threads}t"
+                                speedLabel = if (etaSec >= 5) " · ${"%.1f".format(rtf)}× · ~${etaSec}с$tPart" else " · ${"%.1f".format(rtf)}×$tPart"
+                                if (chunkSrt.isNotBlank()) {
+                                    fullSrt.append(chunkSrt)
+                                    cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
+                                    runCatching { onPartialSrt?.invoke(fullSrt.toString()) }
+                                }
                             }
+                            processedSamples += gotSamples
                         }
-                        processedSamples += gotSamples
                     }
-                }
 
-                coroutineContext.ensureActive()
-                fullSrt.toString()
+                    coroutineContext.ensureActive()
+                    fullSrt.toString()
+                } finally {
+                    runCatching { android.os.Process.setThreadPriority(prevPrio) }
+                }
             }
-        }.also {
+            Result.success(srtResult)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
             runCatching { pcmFile.delete() }
         }
     }

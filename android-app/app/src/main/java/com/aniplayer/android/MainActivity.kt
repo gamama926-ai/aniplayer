@@ -1,6 +1,12 @@
 package com.aniplayer.android
 
+import android.Manifest
+import android.content.ComponentCallbacks2
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -48,13 +54,30 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         tts = TextToSpeech(this) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+        WhisperModelManager.cleanupLegacyModels(applicationContext)
         setContent {
             AniPlayerAndroidApp(
                 onSpeak = { text, lang ->
-                    tts?.language = if (lang == "ja") Locale.JAPANESE else Locale.US
+                    tts?.language = when (lang) {
+                        "ja" -> Locale.JAPANESE
+                        "ru" -> Locale("ru", "RU")
+                        else -> Locale.US
+                    }
                     tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vocab")
                 }
             )
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            WhisperModelManager.releaseCachedContextIfIdle()
         }
     }
 

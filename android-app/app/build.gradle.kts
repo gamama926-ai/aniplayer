@@ -30,6 +30,7 @@ android {
                 cppFlags += listOf("-O3", "-DNDEBUG", "-std=c++17")
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DCMAKE_C_FLAGS_DEBUG=-O3 -DNDEBUG",
                     "-DCMAKE_CXX_FLAGS_DEBUG=-O3 -DNDEBUG",
                 )

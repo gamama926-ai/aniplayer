@@ -2,12 +2,14 @@ package com.aniplayer.android
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +20,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class AsrRequest(
     val cacheKey: String,
@@ -31,6 +36,7 @@ data class AsrRequest(
     val expectedLang: String,
     val translateToEn: Boolean,
     val forceRefresh: Boolean,
+    val runId: Long = 0L,
 )
 
 data class AsrUiState(
@@ -40,45 +46,76 @@ data class AsrUiState(
     val cues: List<SubtitleCue> = emptyList(),
     val completedKey: String? = null,
     val isError: Boolean = false,
+    val runId: Long = 0L,
 )
 
 object AsrSessionManager {
     private val _state = MutableStateFlow(AsrUiState())
     val state: StateFlow<AsrUiState> = _state.asStateFlow()
 
-    @Volatile
-    internal var pendingRequest: AsrRequest? = null
+    private val runIdGen = AtomicLong(0L)
+    internal val pendingRequest = AtomicReference<AsrRequest?>(null)
 
     fun start(context: Context, req: AsrRequest) {
         val cur = _state.value
         if (!req.forceRefresh && cur.running && cur.cacheKey == req.cacheKey) {
             return
         }
-        pendingRequest = req
-        _state.value = AsrUiState(
-            cacheKey = req.cacheKey,
-            running = true,
-            statusText = "Запуск Whisper (${req.modelName}, ${req.langBadge})...",
-            cues = if (cur.cacheKey == req.cacheKey && !req.forceRefresh) cur.cues else emptyList(),
-            completedKey = null,
-            isError = false,
-        )
-        AsrForegroundService.startService(context)
+        val nextId = runIdGen.incrementAndGet()
+        val tagged = req.copy(runId = nextId)
+        pendingRequest.set(tagged)
+        _state.update { prev ->
+            AsrUiState(
+                cacheKey = tagged.cacheKey,
+                running = true,
+                statusText = "Запуск Whisper (${tagged.modelName}, ${tagged.langBadge})...",
+                cues = if (prev.cacheKey == tagged.cacheKey && !tagged.forceRefresh) prev.cues else emptyList(),
+                completedKey = null,
+                isError = false,
+                runId = nextId,
+            )
+        }
+        val started = runCatching {
+            AsrForegroundService.startService(context)
+            true
+        }.getOrElse { err ->
+            android.util.Log.e("AniPlayerASR", "Cannot start AsrForegroundService", err)
+            pendingRequest.compareAndSet(tagged, null)
+            _state.update { prev ->
+                if (prev.runId == nextId) {
+                    prev.copy(
+                        running = false,
+                        statusText = "Не удалось запустить фоновый сервис — откройте приложение на экране",
+                        isError = true,
+                    )
+                } else prev
+            }
+            false
+        }
+        if (!started) return
     }
 
     fun cancel(context: Context) {
+        val cancelledId = runIdGen.incrementAndGet()
+        pendingRequest.set(null)
         if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
         AsrForegroundService.cancelService(context)
-        val cur = _state.value
-        _state.value = cur.copy(
-            running = false,
-            statusText = "Распознавание остановлено",
-            isError = false,
-        )
+        _state.update { prev ->
+            prev.copy(
+                running = false,
+                statusText = "Распознавание остановлено",
+                isError = false,
+                runId = cancelledId,
+            )
+        }
     }
 
-    internal fun updateState(transform: (AsrUiState) -> AsrUiState) {
-        _state.value = transform(_state.value)
+    internal fun currentRunId(): Long = runIdGen.get()
+
+    internal fun updateIfCurrent(runId: Long, transform: (AsrUiState) -> AsrUiState) {
+        _state.update { cur ->
+            if (cur.runId == runId) transform(cur) else cur
+        }
     }
 }
 
@@ -93,48 +130,71 @@ class AsrForegroundService : Service() {
             val intent = Intent(context, AsrForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun cancelService(context: Context) {
             runCatching {
-                val intent = Intent(context, AsrForegroundService::class.java).apply {
-                    action = ACTION_CANCEL
-                }
-                context.startService(intent)
+                val intent = Intent(context, AsrForegroundService::class.java)
+                context.stopService(intent)
             }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var activeJob: Job? = null
+    @Volatile
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "ИИ-субтитры Whisper",
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            nm?.createNotificationChannel(ch)
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "ИИ-субтитры Whisper",
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        nm?.createNotificationChannel(ch)
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AniPlayer:WhisperASR").also {
+                it.setReferenceCounted(false)
+                wakeLock = it
+            }
+            if (!wl.isHeld) wl.acquire(30L * 60L * 1000L) // 30 min bounded timeout
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
         }
     }
 
     private fun buildNotification(title: String, text: String, progressPct: Int = -1): android.app.Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(title)
             .setContentText(text)
+            .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         if (progressPct in 0..100) {
             builder.setProgress(100, progressPct, false)
         } else {
@@ -143,12 +203,27 @@ class AsrForegroundService : Service() {
         return builder.build()
     }
 
-    private fun enterForeground(notif: android.app.Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+    private fun enterForeground(notif: android.app.Notification): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        }.getOrElse { err ->
+            android.util.Log.e("AniPlayerASR", "startForeground failed", err)
+            false
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
+        activeJob?.cancel()
+        activeJob = null
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -156,44 +231,63 @@ class AsrForegroundService : Service() {
             if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
             activeJob?.cancel()
             activeJob = null
+            releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        val req = AsrSessionManager.pendingRequest
+        val req = AsrSessionManager.pendingRequest.getAndSet(null)
         if (req == null) {
-            runCatching { enterForeground(buildNotification("AniPlayer", "Завершение распознавания...")) }
+            // If an active job is already running (duplicate start intent), keep it alive
+            if (activeJob?.isActive == true) return START_NOT_STICKY
+            enterForeground(buildNotification("AniPlayer", "Завершение распознавания..."))
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        enterForeground(buildNotification("AniPlayer · Whisper ${req.modelName}", "Подготовка аудио..."))
+        if (!enterForeground(buildNotification("AniPlayer · Whisper ${req.modelName}", "Подготовка аудио..."))) {
+            AsrSessionManager.updateIfCurrent(req.runId) { cur ->
+                cur.copy(running = false, statusText = "Ошибка запуска фонового сервиса", isError = true)
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
-        if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
-        activeJob?.cancel()
+        val prevJob = activeJob
+        if (prevJob != null && prevJob.isActive) {
+            if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
+            prevJob.cancel()
+        }
 
         val nm = getSystemService(NotificationManager::class.java)
         val pctRe = Regex("""(\d{1,3})%""")
-        lateinit var currentJob: Job
-        currentJob = scope.launch {
+        acquireWakeLock()
+
+        val job = scope.launch {
+            // Wait for previous job to cleanly exit JNI before starting the new one
+            runCatching { prevJob?.join() }
+            if (AsrSessionManager.currentRunId() != req.runId) return@launch
+
             var lastNotifMs = 0L
             val onStatus: (String) -> Unit = { st ->
-                AsrSessionManager.updateState { cur ->
-                    if (cur.cacheKey == req.cacheKey) cur.copy(statusText = st, running = true, isError = false) else cur
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastNotifMs >= 700L) {
-                    lastNotifMs = now
-                    val pct = pctRe.find(st)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 100) ?: -1
-                    nm?.notify(NOTIF_ID, buildNotification("AniPlayer · Whisper ${req.modelName}", st, pct))
+                if (AsrSessionManager.currentRunId() == req.runId) {
+                    AsrSessionManager.updateIfCurrent(req.runId) { cur ->
+                        cur.copy(statusText = st, running = true, isError = false)
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotifMs >= 700L && AsrSessionManager.currentRunId() == req.runId) {
+                        lastNotifMs = now
+                        val pct = pctRe.find(st)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 100) ?: -1
+                        nm?.notify(NOTIF_ID, buildNotification("AniPlayer · Whisper ${req.modelName}", st, pct))
+                    }
                 }
             }
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
-                if (partial.isNotEmpty()) {
-                    AsrSessionManager.updateState { cur ->
-                        if (cur.cacheKey == req.cacheKey) cur.copy(cues = partial) else cur
+                if (partial.isNotEmpty() && AsrSessionManager.currentRunId() == req.runId) {
+                    AsrSessionManager.updateIfCurrent(req.runId) { cur ->
+                        cur.copy(cues = partial)
                     }
                 }
             }
@@ -227,42 +321,42 @@ class AsrForegroundService : Service() {
                 }
 
                 res.onSuccess { cues ->
-                    AsrSessionManager.updateState { cur ->
-                        if (cur.cacheKey == req.cacheKey) {
-                            cur.copy(
-                                running = false,
-                                cues = cues,
-                                completedKey = req.cacheKey,
-                                statusText = "ИИ Whisper (${req.langBadge}): ${cues.size} реплик",
-                                isError = false,
-                            )
-                        } else cur
+                    AsrSessionManager.updateIfCurrent(req.runId) { cur ->
+                        cur.copy(
+                            running = false,
+                            cues = cues,
+                            completedKey = req.cacheKey,
+                            statusText = "ИИ Whisper (${req.langBadge}): ${cues.size} реплик",
+                            isError = false,
+                        )
                     }
                 }.onFailure { err ->
                     if (err !is CancellationException) {
                         android.util.Log.e("AniPlayerASR", "Whisper ASR failed", err)
                         val msg = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
-                        AsrSessionManager.updateState { cur ->
-                            if (cur.cacheKey == req.cacheKey) {
-                                cur.copy(running = false, statusText = "Ошибка: $msg", isError = true)
-                            } else cur
+                        AsrSessionManager.updateIfCurrent(req.runId) { cur ->
+                            cur.copy(running = false, statusText = "Ошибка: $msg", isError = true)
                         }
                     }
                 }
             } finally {
-                if (activeJob === currentJob) {
+                if (AsrSessionManager.currentRunId() == req.runId) {
                     activeJob = null
+                    releaseWakeLock()
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopSelf(startId)
                 }
             }
         }
-        activeJob = currentJob
+        activeJob = job
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
+        activeJob?.cancel()
+        activeJob = null
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }

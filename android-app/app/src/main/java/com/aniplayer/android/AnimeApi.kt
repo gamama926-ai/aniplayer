@@ -440,17 +440,25 @@ object AnimeApi {
         }
     }
 
+    private val translationCache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 128
+    }
+
     /**
-     * Quick word translation (EN/JP -> RU) for clickable subtitles.
+     * Quick word/sentence translation (EN/JP -> RU) for clickable subtitles with in-memory LRU cache.
      */
     suspend fun translateWord(word: String): String = withContext(Dispatchers.IO) {
         val clean = word.trim()
         if (clean.isEmpty()) return@withContext ""
-        runCatching {
+        synchronized(translationCache) {
+            translationCache[clean]?.let { return@withContext it }
+        }
+        val translated = runCatching {
             val enc = URLEncoder.encode(clean, "UTF-8")
             val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=$enc"
             val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
             http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
                 val text = resp.body?.string() ?: return@use ""
                 val arr = json.parseToJsonElement(text).jsonArray
                 arr[0].jsonArray.mapNotNull { seg ->
@@ -458,9 +466,17 @@ object AnimeApi {
                 }.joinToString("").trim()
             }
         }.getOrDefault("")
+        if (translated.isNotBlank()) {
+            synchronized(translationCache) { translationCache[clean] = translated }
+        }
+        translated
     }
 
     fun detectLang(word: String): String {
-        return if (word.any { c -> c in '\u3040'..'\u30FF' || c in '\u4E00'..'\u9FFF' }) "ja" else "en"
+        return when {
+            word.any { c -> c in '\u3040'..'\u30FF' || c in '\u4E00'..'\u9FFF' } -> "ja"
+            word.any { c -> c in '\u0400'..'\u04FF' } -> "ru"
+            else -> "en"
+        }
     }
 }

@@ -474,7 +474,7 @@ fun SettingsScreen(
                     }
 
                     items(WhisperModelManager.MODELS, key = { it.id }) { spec ->
-                        val downloaded = (spec.id in dlState.downloadedIds) || WhisperModelManager.isDownloaded(context, spec)
+                        val downloaded = spec.id in dlState.downloadedIds
                         val isActive = downloaded && activeModelId == spec.id
                         val isDownloading = dlState.downloadingId == spec.id
 
@@ -548,7 +548,9 @@ fun SettingsScreen(
                                         }
                                         OutlinedButton(
                                             onClick = {
+                                                localWhisperMsg = null
                                                 WhisperModelManager.deleteModel(context, spec)
+                                                activeModelId = WhisperModelManager.getActiveModelId(context)
                                             },
                                             shape = shape,
                                         ) { Text("Удалить", color = pal.muted) }

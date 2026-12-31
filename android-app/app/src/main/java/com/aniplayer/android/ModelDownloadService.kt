@@ -2,12 +2,14 @@ package com.aniplayer.android
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,88 +29,134 @@ class ModelDownloadService : Service() {
             val intent = Intent(context, ModelDownloadService::class.java).apply {
                 putExtra(EXTRA_MODEL_ID, modelId)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun cancel(context: Context) {
             runCatching {
-                val intent = Intent(context, ModelDownloadService::class.java).apply {
-                    action = ACTION_CANCEL
-                }
-                context.startService(intent)
+                val intent = Intent(context, ModelDownloadService::class.java)
+                context.stopService(intent)
             }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var activeJob: Job? = null
+    @Volatile
+    private var completedNormally: Boolean = false
+    @Volatile
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Загрузка моделей Whisper",
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            nm?.createNotificationChannel(ch)
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "Загрузка моделей Whisper",
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        nm?.createNotificationChannel(ch)
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AniPlayer:ModelDownload").also {
+                it.setReferenceCounted(false)
+                wakeLock = it
+            }
+            if (!wl.isHeld) wl.acquire(20L * 60L * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
         }
     }
 
     private fun buildNotification(title: String, text: String, progressPct: Int): android.app.Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            1,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(text)
+            .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setProgress(100, progressPct.coerceIn(0, 100), progressPct <= 0)
             .build()
+    }
+
+    private fun enterForeground(notif: android.app.Notification): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        }.getOrElse { err ->
+            android.util.Log.e("AniPlayerModelDL", "startForeground failed", err)
+            false
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        activeJob?.cancel()
+        activeJob = null
+        releaseWakeLock()
+        WhisperModelManager.markCancelled()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             activeJob?.cancel()
+            activeJob = null
+            releaseWakeLock()
             WhisperModelManager.markCancelled()
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
         val modelId = intent?.getStringExtra(EXTRA_MODEL_ID)
         val spec = modelId?.let { id -> WhisperModelManager.MODELS.find { it.id == id } }
         if (spec == null) {
-            val emptyNotif = buildNotification("AniPlayer", "Завершение загрузки...", 0)
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, emptyNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                } else {
-                    startForeground(NOTIF_ID, emptyNotif)
-                }
-            }
+            enterForeground(buildNotification("AniPlayer", "Завершение загрузки...", 0))
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        val initialNotif = buildNotification("AniPlayer", "Загрузка модели ${spec.name}...", 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, initialNotif)
+        if (!enterForeground(buildNotification("AniPlayer", "Загрузка модели ${spec.name}...", 0))) {
+            WhisperModelManager.markCancelled()
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         val nm = getSystemService(NotificationManager::class.java)
-        activeJob?.cancel()
-        lateinit var currentJob: Job
-        currentJob = scope.launch {
+        val prevJob = activeJob
+        prevJob?.cancel()
+        completedNormally = false
+        acquireWakeLock()
+
+        val job = scope.launch {
+            runCatching { prevJob?.join() }
             var lastNotifPct = -1
             try {
                 WhisperModelManager.runResumableDownload(applicationContext, spec) { pct ->
@@ -121,21 +169,29 @@ class ModelDownloadService : Service() {
                         )
                     }
                 }
+                completedNormally = true
             } finally {
-                if (activeJob == currentJob) {
+                if (activeJob === coroutineContext[Job]) {
+                    activeJob = null
+                    releaseWakeLock()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
             }
         }
-        activeJob = currentJob
-
+        activeJob = job
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        val wasActive = activeJob?.isActive == true
         activeJob?.cancel()
-        WhisperModelManager.markCancelled()
+        activeJob = null
+        releaseWakeLock()
+        // Only mark cancelled if interrupted before completion (never clobber success/error states!)
+        if (wasActive && !completedNormally) {
+            WhisperModelManager.markCancelled()
+        }
         scope.cancel()
         super.onDestroy()
     }
