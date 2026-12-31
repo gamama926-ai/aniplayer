@@ -22,7 +22,18 @@ set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+# Use LLVM static OpenMP persistent threadpool so whisper_decode_internal does NOT
+# pthread_create/pthread_join 400+ times per 30s chunk and avoids ggml_barrier 4ms spin stalls!
+set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+execute_process(
+    COMMAND ${CMAKE_C_COMPILER} --target=${CMAKE_C_COMPILER_TARGET} -print-file-name=libomp.a
+    OUTPUT_VARIABLE _omp_static_lib
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+if(EXISTS "${_omp_static_lib}")
+    message(STATUS "AniPlayer: linking static OpenMP ${_omp_static_lib}")
+    set(OpenMP_omp_LIBRARY "${_omp_static_lib}" CACHE FILEPATH "" FORCE)
+endif()
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
@@ -60,8 +71,10 @@ endforeach()
 add_library(whisper_jni SHARED whisper_jni.cpp)
 target_compile_options(whisper_jni PRIVATE ${ANI_OPT_LIST})
 
-# 16 KB ELF page-size alignment (required by Android 15+ 16 KB devices) + strip non-JNI exports
+# 16 KB ELF page-size alignment (required by Android 15+ 16 KB devices) + static libomp + strip non-JNI exports
 target_link_options(whisper_jni PRIVATE
+    "-fopenmp"
+    "-static-openmp"
     "-Wl,-z,max-page-size=16384"
     "-Wl,--exclude-libs,ALL"
 )

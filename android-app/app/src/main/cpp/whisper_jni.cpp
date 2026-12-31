@@ -315,15 +315,11 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
             }
         }
 
-        // Pin calling thread to BIG+MID performance cores so ggml child pthreads inherit BIG+MID affinity
-        cpu_set_t prev_mask;
-        bool had_prev_mask = (sched_getaffinity(0, sizeof(prev_mask), &prev_mask) == 0);
         int perf_cores = 4;
         {
             std::lock_guard<std::mutex> lk(g_perf_mask_mu);
             init_perf_cpu_mask_locked();
             perf_cores = g_perf_cpu_count;
-            sched_setaffinity(0, sizeof(g_perf_cpu_mask), &g_perf_cpu_mask);
         }
 
         const auto t_start = std::chrono::steady_clock::now();
@@ -367,10 +363,6 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
         whisper_reset_timings(ctx);
         int rc = whisper_full(ctx, params, pcm.data(), static_cast<int>(pcm.size()));
         g_last_enc_calls.store(run_state.encoder_calls, std::memory_order_relaxed);
-
-        if (had_prev_mask) {
-            sched_setaffinity(0, sizeof(prev_mask), &prev_mask);
-        }
 
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         LOGI("whisper_full(%.1fs, threads=%d, enc_calls=%d, lang=%s, audio_ctx=%d, rc=%d) took %.2fs (%.1fx realtime)",
