@@ -152,6 +152,15 @@ fn rank_candidates(
                 }
             }
             let mut score = best_text;
+            let mut t_refs: Vec<&str> = targets.iter().map(|s| s.as_str()).collect();
+            if !title_ru.is_empty() {
+                t_refs.push(title_ru);
+            }
+            let target_season = crate::api::catalog::extract_season_from_slice(&t_refs);
+            let cand_season = crate::api::catalog::extract_season_number(Some(&c.title), Some(&c.title_en));
+            if target_season != cand_season {
+                score -= 500;
+            }
             if let (Some(y1), Some(y2)) = (year, c.year) {
                 let diff = y1.abs_diff(y2);
                 score += match diff {

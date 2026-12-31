@@ -222,9 +222,17 @@ pub async fn search_best(
     let exp_is_tv = expected_format
         .map(|f| f.eq_ignore_ascii_case("tv"))
         .unwrap_or(false);
+    let target_season = crate::api::catalog::extract_season_number(Some(t), Some(t));
     let mut best: Option<(f32, AniListDetail)> = None;
     for raw in data.page.media {
         let d = map_detail(raw);
+        let cand_season = crate::api::catalog::extract_season_number(
+            d.title_romaji.as_deref(),
+            d.title_en.as_deref(),
+        );
+        if target_season != cand_season {
+            continue;
+        }
         let mut score = 0.0f32;
         for cand in [
             d.title_en.as_deref(),

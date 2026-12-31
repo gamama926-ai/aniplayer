@@ -60,6 +60,18 @@ fn score_anizone_candidate(
     expected_eps: Option<u32>,
     expected_type: Option<&str>,
 ) -> f32 {
+    // Hard season-number guard: never match Season 1 to Season 2 (e.g. Spice and Wolf 2008 -> Spice and Wolf II 2009)
+    let target_season = extract_season_from_slice(titles);
+    let cand_titles: Vec<&str> = cand.all_titles.iter().map(|s| s.as_str()).collect();
+    let cand_season = extract_season_from_slice(&cand_titles);
+    if target_season != cand_season {
+        return -1.0;
+    }
+    if let (Some(y), Some(cy)) = (year, cand.year) {
+        if y.abs_diff(cy) > 1 {
+            return -1.0;
+        }
+    }
     let mut best_sim = 0.0f32;
     for q in titles {
         if q.trim().is_empty() {
@@ -284,6 +296,16 @@ pub async fn unified_search(query: &str) -> Vec<CatalogCard> {
             return;
         }
         let found = others.iter().position(|o| {
+            if let (Some(y1), Some(y2)) = (o.year, card.year) {
+                if y1.abs_diff(y2) > 1 {
+                    return false;
+                }
+            }
+            if extract_season_number(o.title_ru.as_deref(), o.title_en.as_deref())
+                != extract_season_number(card.title_ru.as_deref(), card.title_en.as_deref())
+            {
+                return false;
+            }
             let s1 = match (&o.title_en, &card.title_en) {
                 (Some(a), Some(b)) => title_similarity(a, b),
                 _ => 0.0,
@@ -350,6 +372,16 @@ pub async fn unified_search(query: &str) -> Vec<CatalogCard> {
             if c.anizone_slug.as_deref() == Some(&az.slug) {
                 return true;
             }
+            if let (Some(y1), Some(y2)) = (c.year, az.year) {
+                if y1.abs_diff(y2) > 1 {
+                    return false;
+                }
+            }
+            if extract_season_number(c.title_ru.as_deref(), c.title_en.as_deref())
+                != extract_season_number(az.title_ru.as_deref(), Some(az.title_en.as_str()))
+            {
+                return false;
+            }
             let s1 = c.title_en.as_deref().map(|t| title_similarity(t, &az.title_en)).unwrap_or(0.0);
             let s2 = match (&c.title_ru, &az.title_ru) {
                 (Some(a), Some(b)) => title_similarity(a, b),
@@ -394,62 +426,86 @@ pub async fn unified_search(query: &str) -> Vec<CatalogCard> {
     merged
 }
 
-fn extract_season_number(title_ru: Option<&str>, title_en: Option<&str>) -> u32 {
-    for raw in [title_ru, title_en].into_iter().flatten() {
+pub(crate) fn extract_season_from_slice(titles: &[&str]) -> u32 {
+    for &raw in titles {
         let s = raw.trim();
         if s.is_empty() {
             continue;
         }
-        let lower = s.to_lowercase();
-        let tokens: Vec<&str> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        for w in tokens.windows(2) {
-            if matches!(w[0], "season" | "сезон" | "part" | "часть") {
-                if let Ok(n) = w[1].parse::<u32>() {
-                    if (1..=20).contains(&n) {
-                        return n;
-                    }
-                }
-            }
-            if matches!(w[1], "season" | "сезон" | "part" | "часть") {
-                let digits: String = w[0].chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(n) = digits.parse::<u32>() {
-                    if (1..=20).contains(&n) {
-                        return n;
-                    }
-                }
-            }
+        let n = extract_season_single(s);
+        if n > 1 {
+            return n;
         }
-        for &tok in &tokens {
-            if let Some(rest) = tok.strip_prefix('s') {
-                if let Ok(n) = rest.parse::<u32>() {
-                    if (2..=20).contains(&n) {
-                        return n;
-                    }
-                }
-            }
+    }
+    1
+}
+
+pub(crate) fn extract_season_number(title_ru: Option<&str>, title_en: Option<&str>) -> u32 {
+    let mut best = 1u32;
+    for raw in [title_ru, title_en].into_iter().flatten() {
+        let n = extract_season_single(raw);
+        if n > 1 {
+            best = n;
+            break;
         }
-        let raw_tokens: Vec<&str> = s
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        for &rt in &raw_tokens {
-            match rt {
-                "II" => return 2,
-                "III" => return 3,
-                "IV" => return 4,
-                "V" => return 5,
-                "VI" => return 6,
-                _ => {}
-            }
-        }
-        if let Some(&last) = tokens.last() {
-            if let Ok(n) = last.parse::<u32>() {
-                if (2..=9).contains(&n) {
+    }
+    best
+}
+
+fn extract_season_single(raw: &str) -> u32 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 1;
+    }
+    let lower = s.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for w in tokens.windows(2) {
+        if matches!(w[0], "season" | "сезон" | "part" | "часть") {
+            if let Ok(n) = w[1].parse::<u32>() {
+                if (1..=20).contains(&n) {
                     return n;
                 }
+            }
+        }
+        if matches!(w[1], "season" | "сезон" | "part" | "часть") {
+            let digits: String = w[0].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if (1..=20).contains(&n) {
+                    return n;
+                }
+            }
+        }
+    }
+    for &tok in &tokens {
+        if let Some(rest) = tok.strip_prefix('s') {
+            if let Ok(n) = rest.parse::<u32>() {
+                if (2..=20).contains(&n) {
+                    return n;
+                }
+            }
+        }
+    }
+    let raw_tokens: Vec<&str> = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for &rt in &raw_tokens {
+        match rt {
+            "II" => return 2,
+            "III" => return 3,
+            "IV" => return 4,
+            "V" => return 5,
+            "VI" => return 6,
+            _ => {}
+        }
+    }
+    if let Some(&last) = tokens.last() {
+        if let Ok(n) = last.parse::<u32>() {
+            if (2..=9).contains(&n) {
+                return n;
             }
         }
     }
