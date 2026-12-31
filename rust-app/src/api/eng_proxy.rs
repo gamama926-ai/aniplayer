@@ -132,19 +132,32 @@ fn parse_subtitles(arr: Option<&Vec<Value>>) -> Vec<SubtitleItem> {
                     .or_else(|| s.get("file"))
                     .and_then(|v| v.as_str())?
                     .to_string();
-                if s_url.is_empty() {
+                let url_lower = s_url.to_lowercase();
+                if s_url.is_empty()
+                    || url_lower.contains("thumbnail")
+                    || url_lower.contains("sprite")
+                    || url_lower.contains("/preview/")
+                {
                     return None;
                 }
-                let lang = s
+                let title = s
                     .get("label")
                     .or_else(|| s.get("language"))
                     .or_else(|| s.get("lang"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("English")
                     .to_string();
+                let lang = s
+                    .get("srclang")
+                    .or_else(|| s.get("lang"))
+                    .or_else(|| s.get("language"))
+                    .or_else(|| s.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en")
+                    .to_lowercase();
                 let is_default = s.get("default").and_then(|v| v.as_bool()).unwrap_or(false);
                 Some(SubtitleItem {
-                    title: lang.clone(),
+                    title,
                     language: lang,
                     is_default,
                     is_forced: false,

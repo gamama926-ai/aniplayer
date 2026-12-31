@@ -1768,7 +1768,11 @@ impl AniPlayerApp {
 
         if (prev == AudioMode::EngDub || prev == AudioMode::EngSub)
             && (new_mode == AudioMode::EngDub || new_mode == AudioMode::EngSub)
-            && self.eng_stream.is_some()
+            && self
+                .eng_stream
+                .as_ref()
+                .map(|s| s.audio_tracks.len() > 1)
+                .unwrap_or(false)
         {
             if let Some(stream) = self.eng_stream.clone() {
                 let (aidx, note) = Self::pick_eng_audio_idx(&stream, new_mode);
@@ -2301,10 +2305,12 @@ impl AniPlayerApp {
                             self.ending = st.ending.clone();
                             self.eng_stream = Some(st);
                             self.open_eng_filtered(resume_sec);
-                            if self.app_state.settings.auto_asr_dub && mode == AudioMode::EngDub {
+                            if sidx >= 0 {
+                                self.load_subtitle(ctx, sidx);
+                            } else if self.app_state.settings.auto_asr_dub && mode == AudioMode::EngDub {
                                 self.start_asr_for_current(ctx);
                             } else {
-                                self.load_subtitle(ctx, sidx);
+                                self.load_subtitle(ctx, -1);
                             }
                             self.save_progress(false);
                         }
