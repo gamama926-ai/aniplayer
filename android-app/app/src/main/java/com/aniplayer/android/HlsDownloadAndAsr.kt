@@ -124,8 +124,8 @@ object HlsMediaHelper {
     }
 
     /**
-     * Downloads an HLS stream (handling master playlist, separate TYPE=AUDIO tracks,
-     * fMP4 EXT-X-MAP init segments, and AES-128 segments) into a local file.
+     * Downloads an HLS stream (or a slice of segments [startSegIdx, endSegIdxExclusive)) into a local file.
+     * Supports master playlist, separate TYPE=AUDIO tracks, fMP4 EXT-X-MAP init segments, and AES-128.
      */
     suspend fun downloadHlsToTs(
         hlsUrl: String,
@@ -133,6 +133,9 @@ object HlsMediaHelper {
         destFile: File,
         preferLowestBandwidth: Boolean = false,
         preferAudioLang: String? = null,
+        startSegIdx: Int = 0,
+        endSegIdxExclusive: Int = Int.MAX_VALUE,
+        onTotalSegments: ((Int) -> Unit)? = null,
         onProgress: (Float) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -246,6 +249,11 @@ object HlsMediaHelper {
             }
 
             if (segments.isEmpty()) error("Сегменты HLS не найдены")
+            onTotalSegments?.invoke(segments.size)
+            val sliceStart = startSegIdx.coerceIn(0, segments.size)
+            val sliceEnd = endSegIdxExclusive.coerceIn(sliceStart, segments.size)
+            val targetSegs = segments.subList(sliceStart, sliceEnd)
+            if (targetSegs.isEmpty()) error("Пустой диапазон сегментов HLS")
             // If fMP4 init map is present, use .mp4 extension so Android MediaExtractor parses fMP4 cleanly
             val actualDest = if (initMapUrl != null && destFile.extension.equals("ts", true)) {
                 File(destFile.parentFile, "${destFile.nameWithoutExtension}.mp4")
@@ -260,18 +268,18 @@ object HlsMediaHelper {
                     val initBytes = fetchBytes(initMapUrl, referer)
                     if (initBytes.isNotEmpty()) out.write(initBytes)
                 }
-                // Parallel sliding-window HLS segment download (3 concurrent connections + 429 backoff, ordered write)
-                val sem = Semaphore(3)
+                // Parallel sliding-window HLS segment download (5 concurrent connections + 429 backoff, ordered write)
+                val sem = Semaphore(5)
                 val doneCount = AtomicInteger(0)
-                val totalSegs = segments.size
-                val windowSize = 9
+                val totalSegs = targetSegs.size
+                val windowSize = 15
                 var startIdx = 0
                 while (startIdx < totalSegs) {
                     coroutineContext.ensureActive()
                     val endIdx = minOf(startIdx + windowSize, totalSegs)
                     val batch = coroutineScope {
                         (startIdx until endIdx).map { idx ->
-                            val (segUrl, key, iv) = segments[idx]
+                            val (segUrl, key, iv) = targetSegs[idx]
                             async(Dispatchers.IO) {
                                 sem.withPermit {
                                     coroutineContext.ensureActive()
@@ -309,28 +317,73 @@ object HlsMediaHelper {
         }
     }
 
+    private const val SRT_CACHE_TTL_MS = 24L * 3600_000L // 24 hours
+    private val CACHE_KEY_RE = Regex("""^(-?\d+)_ep(\d+)_""")
+
+    private fun asrCacheDir(context: Context): File =
+        File(context.filesDir, "asr_srt_cache").apply { mkdirs() }
+
     private fun asrCacheFile(context: Context, cacheKey: String): File {
-        val dir = File(context.cacheDir, "asr_srt_cache").apply { mkdirs() }
         val safe = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        return File(dir, "$safe.srt")
+        return File(asrCacheDir(context), "$safe.srt")
+    }
+
+    /**
+     * Cleans up cached SRT files:
+     * 1) Deletes any SRT older than 24 hours.
+     * 2) For the same anime releaseId, deletes episodes that are >= 3 episodes away
+     *    (e.g. when generating ep 8, ep 5 and earlier are automatically removed).
+     */
+    fun pruneAsrCache(context: Context, currentCacheKey: String? = null) {
+        val now = System.currentTimeMillis()
+        val curMatch = currentCacheKey?.let { CACHE_KEY_RE.find(it) }
+        val curReleaseId = curMatch?.groupValues?.get(1)
+        val curEp = curMatch?.groupValues?.get(2)?.toIntOrNull()
+
+        val files = asrCacheDir(context).listFiles() ?: return
+        for (f in files) {
+            if (!f.isFile) continue
+            val ageMs = now - f.lastModified()
+            if (ageMs > SRT_CACHE_TTL_MS) {
+                f.delete()
+                continue
+            }
+            if (curReleaseId != null && curEp != null) {
+                val m = CACHE_KEY_RE.find(f.nameWithoutExtension)
+                if (m != null && m.groupValues[1] == curReleaseId) {
+                    val fEp = m.groupValues[2].toIntOrNull()
+                    if (fEp != null && kotlin.math.abs(curEp - fEp) >= 3) {
+                        f.delete()
+                    }
+                }
+            }
+        }
     }
 
     fun loadCachedAsr(context: Context, cacheKey: String): List<SubtitleCue>? {
+        pruneAsrCache(context, cacheKey)
         val f = asrCacheFile(context, cacheKey)
         if (!f.exists() || f.length() < 10L) return null
         return runCatching {
             val cues = AnimeApi.parseSrtOrVtt(f.readText())
-            cues.takeIf { it.isNotEmpty() }
+            if (cues.isNotEmpty()) {
+                f.setLastModified(System.currentTimeMillis())
+                cues
+            } else null
         }.getOrNull()
     }
 
     fun saveCachedAsr(context: Context, cacheKey: String, srt: String) {
         if (srt.isBlank()) return
+        pruneAsrCache(context, cacheKey)
         runCatching { asrCacheFile(context, cacheKey).writeText(srt) }
     }
 
     /**
-     * Downloads audio-only (or lowest-bandwidth) HLS stream of the current episode and transcribes it on-device via whisper.cpp.
+     * 2-Stage Streaming HLS ASR:
+     *  - Stage 1: downloads & transcribes the first ~14 segments (~60-90s) immediately so subtitles appear in seconds.
+     *  - Stage 2: downloads & transcribes the remaining episode in the background with exact sample-aligned timestamps.
+     *  - Persists full SRT to disk with 24h TTL + >=3-episode-distance eviction.
      */
     suspend fun transcribeHlsEpisode(
         context: Context,
@@ -340,46 +393,111 @@ object HlsMediaHelper {
         langOverride: String? = null,
         translateToEn: Boolean = false,
         cacheKey: String? = null,
+        forceRefresh: Boolean = false,
         onPartialCues: ((List<SubtitleCue>) -> Unit)? = null,
         onStatus: (String) -> Unit,
     ): Result<List<SubtitleCue>> {
-        if (cacheKey != null) {
+        if (!forceRefresh && cacheKey != null) {
             loadCachedAsr(context, cacheKey)?.let { cached ->
                 onStatus("ИИ-субтитры загружены из кэша (${cached.size} реплик)")
                 return Result.success(cached)
             }
         }
-        val baseFile = File(context.cacheDir, "asr_ep_${hlsUrl.hashCode()}_${System.nanoTime()}.ts")
-        var downloadedFile: File? = null
+        val tag = "${hlsUrl.hashCode()}_${System.nanoTime()}"
+        val file1 = File(context.cacheDir, "asr_s1_$tag.ts")
+        val file2 = File(context.cacheDir, "asr_s2_$tag.ts")
+        var actual1: File? = null
+        var actual2: File? = null
+        val firstStageSegs = 14
         return try {
-            onStatus("Загрузка аудио серии...")
-            val actual = downloadHlsToTs(
+            var totalSegs = 0
+            onStatus("Быстрый старт: загрузка начала серии...")
+            actual1 = downloadHlsToTs(
                 hlsUrl = hlsUrl,
                 referer = referer,
-                destFile = baseFile,
+                destFile = file1,
                 preferLowestBandwidth = true,
                 preferAudioLang = preferAudioLang,
-                onProgress = { p -> onStatus("Загрузка аудио: ${(p * 100).toInt()}%") },
+                startSegIdx = 0,
+                endSegIdxExclusive = firstStageSegs,
+                onTotalSegments = { totalSegs = it },
+                onProgress = { p -> onStatus("Загрузка начала аудио: ${(p * 100).toInt()}%") },
             ).getOrThrow()
-            downloadedFile = actual
 
-            val srt = WhisperModelManager.transcribeLocalFile(
+            var stage1Samples = 0L
+            val stage1EndPct = if (totalSegs > firstStageSegs) {
+                ((firstStageSegs.toFloat() / totalSegs.toFloat()) * 100f).toInt().coerceIn(5, 35)
+            } else 100
+
+            val srt1 = WhisperModelManager.transcribeLocalFile(
                 context = context,
-                mediaFilePath = actual.absolutePath,
+                mediaFilePath = actual1.absolutePath,
                 langOverride = langOverride ?: preferAudioLang,
                 translateToEn = translateToEn,
+                baseOffsetMs = 0L,
+                startCueIndex = 1,
+                progressStartPct = 0,
+                progressEndPct = stage1EndPct,
+                onDecodedSamples = { stage1Samples = it },
                 onStatus = onStatus,
                 onPartialSrt = if (onPartialCues != null) { partial ->
                     onPartialCues(AnimeApi.parseSrtOrVtt(partial))
                 } else null,
             ).getOrThrow()
-            if (cacheKey != null) saveCachedAsr(context, cacheKey, srt)
-            Result.success(AnimeApi.parseSrtOrVtt(srt))
+
+            actual1.delete()
+            file1.delete()
+
+            val combinedSrt = StringBuilder(srt1)
+            val cues1 = AnimeApi.parseSrtOrVtt(srt1)
+            if (cues1.isNotEmpty()) {
+                onPartialCues?.invoke(cues1)
+            }
+
+            if (totalSegs > firstStageSegs) {
+                onStatus("Загрузка остальной части аудио...")
+                actual2 = downloadHlsToTs(
+                    hlsUrl = hlsUrl,
+                    referer = referer,
+                    destFile = file2,
+                    preferLowestBandwidth = true,
+                    preferAudioLang = preferAudioLang,
+                    startSegIdx = firstStageSegs,
+                    endSegIdxExclusive = Int.MAX_VALUE,
+                    onProgress = { p -> onStatus("Загрузка аудио: ${(p * 100).toInt()}%") },
+                ).getOrThrow()
+
+                val offsetMs2 = (stage1Samples * 1000L) / AudioDecoder.TARGET_RATE
+                val nextIdx = (cues1.size + 1).coerceAtLeast(1)
+                val srt2 = WhisperModelManager.transcribeLocalFile(
+                    context = context,
+                    mediaFilePath = actual2.absolutePath,
+                    langOverride = langOverride ?: preferAudioLang,
+                    translateToEn = translateToEn,
+                    baseOffsetMs = offsetMs2,
+                    startCueIndex = nextIdx,
+                    progressStartPct = stage1EndPct,
+                    progressEndPct = 100,
+                    onStatus = onStatus,
+                    onPartialSrt = if (onPartialCues != null) { partial2 ->
+                        onPartialCues(AnimeApi.parseSrtOrVtt(srt1 + partial2))
+                    } else null,
+                ).getOrThrow()
+                combinedSrt.append(srt2)
+            }
+
+            val finalSrt = combinedSrt.toString()
+            val finalCues = AnimeApi.parseSrtOrVtt(finalSrt)
+            if (finalCues.isEmpty()) error("Речь не распознана")
+            if (cacheKey != null) saveCachedAsr(context, cacheKey, finalSrt)
+            Result.success(finalCues)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            downloadedFile?.delete()
-            baseFile.delete()
+            actual1?.delete()
+            actual2?.delete()
+            file1.delete()
+            file2.delete()
         }
     }
 }

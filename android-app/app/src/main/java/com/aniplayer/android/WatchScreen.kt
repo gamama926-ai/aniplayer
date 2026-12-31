@@ -140,6 +140,7 @@ fun WatchScreen(
     var anizoneStream by remember { mutableStateOf<AniZoneStream?>(null) }
     var streamNotice by remember { mutableStateOf<String?>(null) }
     var asrRunning by remember { mutableStateOf(false) }
+    var asrRunId by remember { mutableLongStateOf(0L) }
     var asrStatus by remember { mutableStateOf<String?>(null) }
     var asrJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadedMediaUrl by remember { mutableStateOf<String?>(null) }
@@ -355,6 +356,32 @@ fun WatchScreen(
         }
     }
 
+    // Background subtitle track loader: always loads external API subtitles alongside Whisper
+    // even when video comes from KAA or AniLibria (which don't include subtitle tracks).
+    LaunchedEffect(release.id, currentEpNum, settings.engProxyUrl, anizoneStream) {
+        if (offlineFilePath != null || settings.engProxyUrl.isBlank()) return@LaunchedEffect
+        if (subTracks.isNotEmpty()) return@LaunchedEffect
+        val fetched = EngProxyApi.fetchSubtitlesForEpisode(
+            proxyBaseUrl = settings.engProxyUrl,
+            titleEn = release.titleEn,
+            titleRu = release.titleRu,
+            episode = currentEpNum,
+            year = release.year,
+        )
+        if (fetched.isNotEmpty() && subTracks.isEmpty()) {
+            subTracks = fetched
+            if (!aiSubSelected && selectedSubIdx < 0 && audioMode != "ru_dub") {
+                val defIdx = fetched.indexOfFirst {
+                    it.lang.startsWith("en", true) || it.label.contains("eng", true)
+                }.takeIf { it >= 0 } ?: 0
+                selectedSubIdx = defIdx
+                fetched[defIdx].url?.let { u ->
+                    subCues = AniZoneApi.fetchSubtitlesWithReferer(u, anizoneStream?.referer?.ifBlank { AniZoneApi.REFERER } ?: AniZoneApi.REFERER)
+                }
+            }
+        }
+    }
+
     // Active playback URL with automatic cross-API fallback (KAA/Proxy <-> AniLibria)
     val usingExternalStream = offlineFilePath == null && anizoneStream != null && (audioMode != "ru_dub" || ruUrlForCurrentEp == null)
     val activeUrl: String? = when {
@@ -398,13 +425,16 @@ fun WatchScreen(
             return
         }
         // Cancel any previous in-flight transcription immediately when switching dub/language/episode
+        val myRunId = asrRunId + 1L
+        asrRunId = myRunId
+        if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
         asrJob?.cancel()
         asrJob = null
-        asrRunning = false
 
         if (!forceRefresh) {
             val cached = HlsMediaHelper.loadCachedAsr(context, asrCacheKey)
             if (cached != null) {
+                asrRunning = false
                 aiSubCues = cached
                 subCues = cached
                 subEnabled = true
@@ -429,13 +459,13 @@ fun WatchScreen(
         asrJob = scope.launch {
             val postStatus: (String) -> Unit = { st ->
                 mainHandler.post {
-                    if (latestAsrCacheKey == targetKey) asrStatus = st
+                    if (asrRunId == myRunId && latestAsrCacheKey == targetKey) asrStatus = st
                 }
             }
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
                 if (partial.isNotEmpty()) {
                     mainHandler.post {
-                        if (latestAsrCacheKey == targetKey) {
+                        if (asrRunId == myRunId && latestAsrCacheKey == targetKey) {
                             aiSubCues = partial
                             if (aiSubSelected) {
                                 subCues = partial
@@ -465,12 +495,13 @@ fun WatchScreen(
                     preferAudioLang = prefAudio,
                     langOverride = expectedLang,
                     translateToEn = translateToEn,
-                    cacheKey = if (forceRefresh) null else targetKey,
+                    cacheKey = targetKey,
+                    forceRefresh = forceRefresh,
                     onPartialCues = onPartial,
                     onStatus = postStatus,
                 )
             }
-            if (latestAsrCacheKey != targetKey) return@launch
+            if (asrRunId != myRunId || latestAsrCacheKey != targetKey) return@launch
             asrRunning = false
             res.onSuccess { cues ->
                 aiSubCues = cues
@@ -493,6 +524,7 @@ fun WatchScreen(
     // Automatically re-transcribe immediately whenever AI track, stream URL, dub mode, language, or translate flag changes
     LaunchedEffect(aiSubSelected, activeUrl, activeReferer, asrCacheKey, offlineFilePath) {
         if (!aiSubSelected) {
+            if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
             asrJob?.cancel()
             asrRunning = false
             return@LaunchedEffect
@@ -666,6 +698,7 @@ fun WatchScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
             asrJob?.cancel()
             val ep = latestEp
             if (ep != null) {
@@ -1829,12 +1862,13 @@ fun WatchScreen(
                             .clip(shape)
                             .background(if (aiSubSelected) pal.accent else pal.surface2)
                             .clickable {
+                                val wasSelected = aiSubSelected
                                 aiSubSelected = true
                                 selectedSubIdx = -1
                                 subEnabled = true
                                 if (aiSubCues.isNotEmpty()) {
                                     subCues = aiSubCues
-                                } else {
+                                } else if (wasSelected && !asrRunning) {
                                     runWhisperAsr(forceRefresh = false)
                                 }
                             }
@@ -1965,10 +1999,13 @@ fun WatchScreen(
                         onCheckedChange = { enabled ->
                             onUpdateSettings(settings.copy(preferAiSubtitles = enabled))
                             if (enabled) {
+                                val wasSelected = aiSubSelected
                                 aiSubSelected = true
                                 selectedSubIdx = -1
                                 subEnabled = true
-                                runWhisperAsr(forceRefresh = false)
+                                if (wasSelected && !asrRunning) {
+                                    runWhisperAsr(forceRefresh = false)
+                                }
                             }
                         },
                     )
@@ -1979,10 +2016,14 @@ fun WatchScreen(
                     if (activeUrl != null) {
                         Button(
                             onClick = {
+                                val wasSelected = aiSubSelected
                                 aiSubSelected = true
                                 selectedSubIdx = -1
                                 subEnabled = true
-                                runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty())
+                                // Avoid double-triggering LaunchedEffect when transitioning false -> true
+                                if (wasSelected) {
+                                    runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty() || asrCompletedKey == asrCacheKey)
+                                }
                             },
                             enabled = !asrRunning,
                             colors = ButtonDefaults.buttonColors(
@@ -2005,7 +2046,7 @@ fun WatchScreen(
                             Text(
                                 when {
                                     asrRunning -> "Распознавание..."
-                                    aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
+                                    asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
                                     else -> "Распознать речь (${activeModel.name})"
                                 },
                                 color = if (asrRunning) pal.muted else pal.accentFg,

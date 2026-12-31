@@ -28,7 +28,11 @@ android {
             cmake {
                 cFlags += listOf("-O3", "-DNDEBUG")
                 cppFlags += listOf("-O3", "-DNDEBUG", "-std=c++17")
-                arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
+                arguments += listOf(
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DCMAKE_C_FLAGS_DEBUG=-O3 -DNDEBUG",
+                    "-DCMAKE_CXX_FLAGS_DEBUG=-O3 -DNDEBUG",
+                )
             }
         }
     }

@@ -540,4 +540,67 @@ object EngProxyApi {
             error("Ни один ENG-прокси не нашёл ${if (wantDub) "ENG Dub" else "Оригинал"} для серии $episode")
         }
     }
+
+    /**
+     * Lightweight background subtitle fetcher: collects all external VTT/SRT subtitle tracks
+     * from configured proxies even when video is playing from KAA or AniLibria (which have no subtitles).
+     */
+    suspend fun fetchSubtitlesForEpisode(
+        proxyBaseUrl: String,
+        titleEn: String,
+        titleRu: String,
+        episode: Int,
+        year: Int? = null,
+    ): List<SubTrack> = withContext(Dispatchers.IO) {
+        val urls = splitProxyUrls(proxyBaseUrl)
+        if (urls.isEmpty()) return@withContext emptyList()
+        val alId = resolveAniListId(titleEn, titleRu, year)
+        val collected = LinkedHashMap<String, SubTrack>()
+
+        for (base in urls) {
+            val detected = detectKindSingle(base)
+            if (!detected.ok) continue
+            when (detected.kind) {
+                ProxyKind.Anivexa -> {
+                    if (alId != null) {
+                        for (audio in listOf("sub", "dub")) {
+                            for (provider in ANIVEXA_PROVIDERS.take(5)) {
+                                val (code, el) = httpGetJson("$base/watch/$provider/$alId/$audio/$provider-$episode")
+                                if (code !in 200..299 || el !is JsonObject) continue
+                                val streams = el["streams"] as? JsonArray ?: continue
+                                for (stEl in streams) {
+                                    val st = stEl as? JsonObject ?: continue
+                                    val subs = parseSubTracks(st["subtitles"] as? JsonArray)
+                                    for (s in subs) {
+                                        val u = s.url ?: continue
+                                        if (!collected.containsKey(u)) {
+                                            collected[u] = s.copy(label = "${s.label} ($provider)")
+                                        }
+                                    }
+                                }
+                                if (collected.isNotEmpty()) break
+                            }
+                            if (collected.isNotEmpty()) break
+                        }
+                    }
+                }
+                ProxyKind.HiAnime -> {
+                    val st = tryHiAnime(base, titleEn, titleRu, episode, wantDub = false, strictAudio = false)
+                    st?.subtitles?.forEach { s ->
+                        val u = s.url ?: return@forEach
+                        collected.putIfAbsent(u, s.copy(label = "${s.label} (HiAnime)"))
+                    }
+                }
+                else -> {
+                    val st = tryAllAnimeOrKuhi(base, titleEn, titleRu, alId, episode, wantDub = false)
+                    st?.subtitles?.forEach { s ->
+                        val u = s.url ?: return@forEach
+                        collected.putIfAbsent(u, s)
+                    }
+                }
+            }
+            if (collected.isNotEmpty()) break
+        }
+        collected.values.toList()
+    }
 }
