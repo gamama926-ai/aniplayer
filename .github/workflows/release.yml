@@ -53,7 +53,7 @@ jobs:
           path: aniplayer-windows-x86_64.zip
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
