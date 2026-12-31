@@ -445,7 +445,8 @@ object AnimeApi {
     }
 
     /**
-     * Quick word/sentence translation (EN/JP -> RU) for clickable subtitles with in-memory LRU cache.
+     * Quick word/sentence translation (EN/JP -> RU) for clickable subtitles with in-memory LRU cache
+     * and 3-tier automatic fallback (clients5 Google -> gtx Google -> MyMemory) so VPN/429 never breaks translation.
      */
     suspend fun translateWord(word: String): String = withContext(Dispatchers.IO) {
         val clean = word.trim()
@@ -453,19 +454,65 @@ object AnimeApi {
         synchronized(translationCache) {
             translationCache[clean]?.let { return@withContext it }
         }
-        val translated = runCatching {
-            val enc = URLEncoder.encode(clean, "UTF-8")
-            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=$enc"
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+        val enc = URLEncoder.encode(clean, "UTF-8")
+        val ua = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        // 1. Google clients5 dict-chrome-ex (works reliably even behind VPNs)
+        var translated = runCatching {
+            val url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=ru&q=$enc"
+            val req = Request.Builder().url(url).header("User-Agent", ua).build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use ""
-                val text = resp.body?.string() ?: return@use ""
-                val arr = json.parseToJsonElement(text).jsonArray
-                arr[0].jsonArray.mapNotNull { seg ->
-                    seg.jsonArray[0].jsonPrimitive.contentOrNull
-                }.joinToString("").trim()
+                val text = resp.body?.string()?.trim() ?: return@use ""
+                if (!text.startsWith("[")) return@use ""
+                val root = json.parseToJsonElement(text).jsonArray
+                val first = root.firstOrNull() ?: return@use ""
+                when (first) {
+                    is JsonArray -> first.firstOrNull()?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                    is kotlinx.serialization.json.JsonPrimitive -> first.contentOrNull.orEmpty().trim()
+                    else -> ""
+                }
             }
         }.getOrDefault("")
+
+        // 2. Google translate_a/single (gtx) fallback
+        if (translated.isBlank()) {
+            translated = runCatching {
+                val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=$enc"
+                val req = Request.Builder().url(url).header("User-Agent", ua).build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use ""
+                    val text = resp.body?.string()?.trim() ?: return@use ""
+                    if (!text.startsWith("[")) return@use ""
+                    val arr = json.parseToJsonElement(text).jsonArray
+                    arr[0].jsonArray.mapNotNull { seg ->
+                        seg.jsonArray[0].jsonPrimitive.contentOrNull
+                    }.joinToString("").trim()
+                }
+            }.getOrDefault("")
+        }
+
+        // 3. MyMemory public API fallback (completely independent of Google)
+        if (translated.isBlank()) {
+            translated = runCatching {
+                val srcLang = when (detectLang(clean)) {
+                    "ja" -> "ja"
+                    "ru" -> "ru"
+                    else -> "en"
+                }
+                if (srcLang == "ru") return@runCatching clean
+                val url = "https://api.mymemory.translated.net/get?q=$enc&langpair=$srcLang|ru"
+                val req = Request.Builder().url(url).header("User-Agent", ua).build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use ""
+                    val text = resp.body?.string() ?: return@use ""
+                    val obj = json.parseToJsonElement(text).jsonObject
+                    val data = obj["responseData"]?.jsonObject ?: return@use ""
+                    data["translatedText"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                }
+            }.getOrDefault("")
+        }
+
         if (translated.isNotBlank()) {
             synchronized(translationCache) { translationCache[clean] = translated }
         }
