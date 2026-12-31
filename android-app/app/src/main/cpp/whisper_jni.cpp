@@ -81,12 +81,26 @@ static void init_perf_cpu_mask_locked() {
          g_perf_cpu_count, n_cpus, min_f == LONG_MAX ? 0L : min_f, max_f);
 }
 
+struct ChunkRunState {
+    int encoder_calls = 0;
+    int max_encoder_calls = 2;
+};
+
 static bool ggml_abort_cb(void* /* user_data */) {
     return g_abort_requested.load(std::memory_order_relaxed);
 }
 
-static bool encoder_begin_cb(struct whisper_context* /* ctx */, struct whisper_state* /* state */, void* /* user_data */) {
-    return !g_abort_requested.load(std::memory_order_relaxed);
+static bool encoder_begin_cb(struct whisper_context* /* ctx */, struct whisper_state* /* state */, void* user_data) {
+    if (g_abort_requested.load(std::memory_order_relaxed)) return false;
+    auto* st = static_cast<ChunkRunState*>(user_data);
+    if (st != nullptr) {
+        if (st->encoder_calls >= st->max_encoder_calls) {
+            // Prevent BGM/OP timestamp hallucination loops from re-encoding the same 30s chunk 10-30x!
+            return false;
+        }
+        st->encoder_calls++;
+    }
+    return true;
 }
 
 static std::string format_srt_time_ms(int64_t ms) {
@@ -327,10 +341,14 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
         params.entropy_thold = 2.4f;
         params.logprob_thold = -1.0f;
         params.language = validated_lang;
+        ChunkRunState run_state;
+        run_state.encoder_calls = 0;
+        run_state.max_encoder_calls = 2;
+
         params.abort_callback = ggml_abort_cb;
         params.abort_callback_user_data = nullptr;
         params.encoder_begin_callback = encoder_begin_cb;
-        params.encoder_begin_callback_user_data = nullptr;
+        params.encoder_begin_callback_user_data = &run_state;
 
         const int max_audio_ctx = whisper_n_audio_ctx(ctx);
         if (audio_s < 26.0 && max_audio_ctx > 128) {
@@ -346,8 +364,8 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
         }
 
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-        LOGI("whisper_full(%.1fs, threads=%d, lang=%s, audio_ctx=%d, rc=%d) took %.2fs (%.1fx realtime)",
-             audio_s, params.n_threads, validated_lang ? validated_lang : "auto",
+        LOGI("whisper_full(%.1fs, threads=%d, enc_calls=%d, lang=%s, audio_ctx=%d, rc=%d) took %.2fs (%.1fx realtime)",
+             audio_s, params.n_threads, run_state.encoder_calls, validated_lang ? validated_lang : "auto",
              params.audio_ctx, rc, elapsed_s, elapsed_s > 0.001 ? audio_s / elapsed_s : 0.0);
 
         if (rc != 0 || g_abort_requested.load(std::memory_order_relaxed)) {
