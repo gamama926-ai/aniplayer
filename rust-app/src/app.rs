@@ -1136,8 +1136,24 @@ impl AniPlayerApp {
             return Vec::new();
         };
         match self.mode {
-            AudioMode::RuDub => a.ru_episodes.iter().map(|e| e.ordinal).collect(),
-            AudioMode::EngDub | AudioMode::EngSub => a.eng_episodes.iter().map(|e| e.number).collect(),
+            AudioMode::RuDub => {
+                if !a.ru_episodes.is_empty() {
+                    a.ru_episodes.iter().map(|e| e.ordinal).collect()
+                } else if !a.eng_episodes.is_empty() {
+                    a.eng_episodes.iter().map(|e| e.number).collect()
+                } else {
+                    (1..=12).collect()
+                }
+            }
+            AudioMode::EngDub | AudioMode::EngSub => {
+                if !a.eng_episodes.is_empty() {
+                    a.eng_episodes.iter().map(|e| e.number).collect()
+                } else if !a.ru_episodes.is_empty() {
+                    a.ru_episodes.iter().map(|e| e.ordinal).collect()
+                } else {
+                    (1..=12).collect()
+                }
+            }
         }
     }
 
@@ -5869,6 +5885,29 @@ impl AniPlayerApp {
 
                                 match self.player_menu_tab {
                                     PlayerMenuTab::Video => {
+                                        // Dub / audio language selector right inside the player menu (also works in fullscreen!)
+                                        if !self.playing_offline {
+                                            if let Some(ref a) = anime {
+                                                let has_ru = !a.ru_episodes.is_empty();
+                                                let mut next_mode_menu: Option<AudioMode> = None;
+                                                ui.label(RichText::new("Озвучка").font(font_medium(12.0)).color(pal.muted));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                                    for (m, lbl, avail) in [
+                                                        (AudioMode::RuDub, "RU Dub", has_ru),
+                                                        (AudioMode::EngDub, "ENG Dub", true),
+                                                        (AudioMode::EngSub, "Оригинал", true),
+                                                    ] {
+                                                        if avail && chip_button(ui, lbl, self.mode == m) && self.mode != m {
+                                                            next_mode_menu = Some(m);
+                                                        }
+                                                    }
+                                                });
+                                                if let Some(m) = next_mode_menu {
+                                                    self.switch_mode(ctx, m);
+                                                }
+                                            }
+                                        }
                                         // Quality chips
                                         if self.mode == AudioMode::RuDub && !self.playing_offline {
                                             if let Some(ref a) = anime {
@@ -6797,31 +6836,28 @@ impl AniPlayerApp {
                     pill(ui, "Офлайн");
                 } else if let Some(ref anime_ref) = self.anime.clone() {
                     let has_ru = !anime_ref.ru_episodes.is_empty();
-                    let has_eng = !anime_ref.eng_episodes.is_empty();
-                    if has_ru || has_eng {
-                        let mut next_mode: Option<AudioMode> = None;
-                        egui::Frame::NONE
-                            .fill(pal.surface)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::same(2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for (m, lbl, avail) in [
-                                        (AudioMode::RuDub, "RU", has_ru),
-                                        (AudioMode::EngDub, "ENG", has_eng),
-                                        (AudioMode::EngSub, "Ориг", has_eng),
-                                    ] {
-                                        if avail && segmented_pill_tab(ui, lbl, self.mode == m, pal) && self.mode != m {
-                                            next_mode = Some(m);
-                                        }
+                    let mut next_mode: Option<AudioMode> = None;
+                    egui::Frame::NONE
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (m, lbl, avail) in [
+                                    (AudioMode::RuDub, "RU", has_ru),
+                                    (AudioMode::EngDub, "ENG", true),
+                                    (AudioMode::EngSub, "Ориг", true),
+                                ] {
+                                    if avail && segmented_pill_tab(ui, lbl, self.mode == m, pal) && self.mode != m {
+                                        next_mode = Some(m);
                                     }
-                                });
+                                }
                             });
-                        if let Some(m) = next_mode {
-                            self.switch_mode(ctx, m);
-                        }
+                        });
+                    if let Some(m) = next_mode {
+                        self.switch_mode(ctx, m);
                     }
                 }
 
