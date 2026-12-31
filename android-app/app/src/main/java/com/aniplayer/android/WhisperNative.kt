@@ -24,7 +24,6 @@ object WhisperNative {
         lang: String,
         translateToEn: Boolean,
         threads: Int,
-        vadModelPath: String?,
     ): ByteArray
 
     fun transcribeChunk(
@@ -35,10 +34,9 @@ object WhisperNative {
         lang: String,
         translateToEn: Boolean = false,
         threads: Int,
-        vadModelPath: String? = null,
     ): String {
         val bytes = nativeTranscribeChunkBytes(
-            ctxPtr, samples, offsetMs, startIndex, lang, translateToEn, threads, vadModelPath
+            ctxPtr, samples, offsetMs, startIndex, lang, translateToEn, threads
         )
         return if (bytes.isEmpty()) "" else String(bytes, Charsets.UTF_8)
     }

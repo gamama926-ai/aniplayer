@@ -38,8 +38,6 @@ object WhisperModelManager {
     private const val PREFS = "aniplayer_whisper_prefs"
     private const val KEY_ACTIVE_MODEL = "active_model_id"
     private const val KEY_ASR_LANG = "asr_lang"
-    private const val SILERO_VAD_FILE = "ggml-silero-v6.2.0.bin"
-    private const val SILERO_VAD_URL = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin"
 
     val MODELS: List<WhisperModelSpec> = listOf(
         WhisperModelSpec(
@@ -202,40 +200,6 @@ object WhisperModelManager {
     }
 
     /**
-     * Auto-downloads the tiny (~885 KB) Silero VAD v6.2.0 GGML model once so whisper.cpp
-     * natively skips anime OP/ED/music/silence (1.7x-2.5x speedup). Gracefully returns null if offline.
-     */
-    private suspend fun ensureSileroVadModel(context: Context): String? = withContext(Dispatchers.IO) {
-        val dest = File(modelsDir(context), SILERO_VAD_FILE)
-        if (dest.exists() && dest.length() > 200_000L) return@withContext dest.absolutePath
-        runCatching {
-            val tmp = File(modelsDir(context), "$SILERO_VAD_FILE.part")
-            val req = Request.Builder()
-                .url(SILERO_VAD_URL)
-                .header("User-Agent", "AniPlayerAndroid/1.2")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                val body = resp.body ?: return@runCatching null
-                body.byteStream().use { inp ->
-                    FileOutputStream(tmp).use { out -> inp.copyTo(out, 32 * 1024) }
-                }
-            }
-            if (tmp.exists() && tmp.length() > 200_000L) {
-                if (dest.exists()) dest.delete()
-                if (!tmp.renameTo(dest)) {
-                    tmp.copyTo(dest, overwrite = true)
-                    tmp.delete()
-                }
-                dest.absolutePath
-            } else {
-                tmp.delete()
-                null
-            }
-        }.getOrNull()
-    }
-
-    /**
      * Resumable HTTP Range download running inside ModelDownloadService so leaving Settings
      * or minimizing the app NEVER cancels or loses download progress.
      */
@@ -382,7 +346,6 @@ object WhisperModelManager {
             if (totalSamples <= 0L) error("Аудиодорожка не найдена")
             onDecodedSamples?.invoke(totalSamples)
 
-            val vadPath = ensureSileroVadModel(context)
             val modelPath = modelFile(context, spec).absolutePath
 
             transcribeMutex.withLock {
@@ -418,9 +381,8 @@ object WhisperModelManager {
                 // Use all performance cores (e.g. 6 on Pixel Tensor G5/G6, 4-6 on Snapdragon), skipping 2 LITTLE cores
                 val cores = Runtime.getRuntime().availableProcessors()
                 val threads = (cores - 2).coerceIn(4, 6)
-                // With Silero VAD, 60s windows let VAD pack speech and skip OP/ED/silence cleanly; without VAD, exact 30s window
-                val chunkSecTarget = if (vadPath != null) 60 else 30
-                val chunkSamples = AudioDecoder.TARGET_RATE * chunkSecTarget
+                // Exact 30s Whisper encoder window (no Silero VAD overhead — ~15-25x realtime on ARM64 Q8_0!)
+                val chunkSamples = AudioDecoder.TARGET_RATE * 30
                 val rawBuf = ByteArray(chunkSamples * 2)
                 val reusableFloat = FloatArray(chunkSamples)
                 val fullSrt = StringBuilder()
@@ -468,7 +430,6 @@ object WhisperModelManager {
                                     lang = lang,
                                     translateToEn = translateToEn,
                                     threads = threads,
-                                    vadModelPath = vadPath,
                                 )
                             }.getOrDefault("")
                             if (!coroutineContext.isActive) break

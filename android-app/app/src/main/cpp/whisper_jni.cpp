@@ -113,8 +113,7 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     jint start_index,
     jstring lang_j,
     jboolean translate_to_en,
-    jint n_threads,
-    jstring vad_model_path_j
+    jint n_threads
 ) {
     if (ctx_ptr == 0 || pcm_j == nullptr) {
         return to_jbyte_array(env, "");
@@ -134,10 +133,6 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     const char* lang_c = lang_j ? env->GetStringUTFChars(lang_j, nullptr) : nullptr;
     std::string lang_str = lang_c ? std::string(lang_c) : "auto";
     if (lang_c) env->ReleaseStringUTFChars(lang_j, lang_c);
-
-    const char* vad_c = vad_model_path_j ? env->GetStringUTFChars(vad_model_path_j, nullptr) : nullptr;
-    std::string vad_path = vad_c ? std::string(vad_c) : "";
-    if (vad_c) env->ReleaseStringUTFChars(vad_model_path_j, vad_c);
 
     // Boost thread priority so Android EAS schedules Whisper on BIG/MID cores instead of LITTLE cores
     setpriority(PRIO_PROCESS, 0, -8);
@@ -168,11 +163,7 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
     params.encoder_begin_callback = encoder_begin_cb;
     params.encoder_begin_callback_user_data = nullptr;
 
-    if (!vad_path.empty()) {
-        params.vad = true;
-        params.vad_model_path = vad_path.c_str();
-        params.vad_params = whisper_vad_default_params();
-    } else if (audio_s < 26.0) {
+    if (audio_s < 26.0) {
         // Shrink encoder context quadratically for short tail chunks (< 26s)
         int ctx_frames = ((static_cast<int>(std::ceil(audio_s * 50.0)) + 64 + 63) & ~63);
         params.audio_ctx = std::min(1500, std::max(128, ctx_frames));
@@ -180,8 +171,8 @@ Java_com_aniplayer_android_WhisperNative_nativeTranscribeChunkBytes(
 
     int rc = whisper_full(ctx, params, pcm.data(), static_cast<int>(pcm.size()));
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    LOGI("whisper_full(%.1fs, threads=%d, vad=%d, audio_ctx=%d, rc=%d) took %.2fs (%.1fx realtime)",
-         audio_s, params.n_threads, params.vad ? 1 : 0, params.audio_ctx, rc, elapsed_s,
+    LOGI("whisper_full(%.1fs, threads=%d, audio_ctx=%d, rc=%d) took %.2fs (%.1fx realtime)",
+         audio_s, params.n_threads, params.audio_ctx, rc, elapsed_s,
          elapsed_s > 0.001 ? audio_s / elapsed_s : 0.0);
     if (rc != 0) {
         if (!g_abort_requested.load(std::memory_order_relaxed)) {

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.collectAsState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -139,10 +140,9 @@ fun WatchScreen(
     var anizoneSlug by remember(release.id) { mutableStateOf(release.anizoneSlug) }
     var anizoneStream by remember { mutableStateOf<AniZoneStream?>(null) }
     var streamNotice by remember { mutableStateOf<String?>(null) }
+    val asrBgState by AsrSessionManager.state.collectAsState()
     var asrRunning by remember { mutableStateOf(false) }
-    var asrRunId by remember { mutableLongStateOf(0L) }
     var asrStatus by remember { mutableStateOf<String?>(null) }
-    var asrJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadedMediaUrl by remember { mutableStateOf<String?>(null) }
     var preloadedNextEp by remember(release.id, audioMode) { mutableStateOf<Pair<Int, AniZoneStream>?>(null) }
     var preloadingNextNum by remember(release.id, audioMode) { mutableIntStateOf(-1) }
@@ -413,6 +413,26 @@ fun WatchScreen(
     val latestAsrCacheKey by rememberUpdatedState(asrCacheKey)
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
 
+    // Sync live UI state from background AsrForegroundService (survives app minimize / PiP / rotation)
+    LaunchedEffect(asrBgState, asrCacheKey, aiSubSelected) {
+        if (asrBgState.cacheKey == asrCacheKey) {
+            asrRunning = asrBgState.running
+            asrStatus = asrBgState.statusText
+            if (asrBgState.cues.isNotEmpty()) {
+                aiSubCues = asrBgState.cues
+                if (aiSubSelected) {
+                    subCues = asrBgState.cues
+                    subEnabled = true
+                }
+            }
+            if (asrBgState.completedKey == asrCacheKey) {
+                asrCompletedKey = asrCacheKey
+            }
+        } else if (asrRunning && asrBgState.cacheKey != asrCacheKey) {
+            asrRunning = false
+        }
+    }
+
     fun runWhisperAsr(forceRefresh: Boolean = false) {
         val activeModel = WhisperModelManager.activeDownloadedModel(context)
         val url = activeUrl
@@ -424,12 +444,13 @@ fun WatchScreen(
             asrStatus = "Ожидание потока серии для ИИ-субтитров..."
             return
         }
-        // Cancel any previous in-flight transcription immediately when switching dub/language/episode
-        val myRunId = asrRunId + 1L
-        asrRunId = myRunId
-        if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
-        asrJob?.cancel()
-        asrJob = null
+        // If background Foreground Service is already transcribing this exact episode/lang, just keep syncing
+        val bg = AsrSessionManager.state.value
+        if (!forceRefresh && bg.running && bg.cacheKey == asrCacheKey) {
+            asrRunning = true
+            asrStatus = bg.statusText
+            return
+        }
 
         if (!forceRefresh) {
             val cached = HlsMediaHelper.loadCachedAsr(context, asrCacheKey)
@@ -443,90 +464,33 @@ fun WatchScreen(
                 return
             }
         }
-        asrRunning = true
-        asrStatus = "Запуск Whisper (${activeModel.name}, $asrLangBadge)..."
-        val targetKey = asrCacheKey
-        val ref = activeReferer
-        val offline = offlineFilePath
         val prefAudio = when (audioMode) {
             "eng_dub" -> "en"
             "eng_sub" -> "ja"
             else -> "ru"
         }
-        val expectedLang = effectiveAsrLang
-        val translateToEn = settings.whisperTranslateToEn
-        val mainHandler = Handler(Looper.getMainLooper())
-        asrJob = scope.launch {
-            val postStatus: (String) -> Unit = { st ->
-                mainHandler.post {
-                    if (asrRunId == myRunId && latestAsrCacheKey == targetKey) asrStatus = st
-                }
-            }
-            val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
-                if (partial.isNotEmpty()) {
-                    mainHandler.post {
-                        if (asrRunId == myRunId && latestAsrCacheKey == targetKey) {
-                            aiSubCues = partial
-                            if (aiSubSelected) {
-                                subCues = partial
-                                subEnabled = true
-                            }
-                        }
-                    }
-                }
-            }
-            val res = if (offline != null) {
-                WhisperModelManager.transcribeLocalFile(
-                    context = context,
-                    mediaFilePath = offline,
-                    langOverride = expectedLang,
-                    translateToEn = translateToEn,
-                    onStatus = postStatus,
-                    onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
-                ).map { srt ->
-                    HlsMediaHelper.saveCachedAsr(context, targetKey, srt)
-                    AnimeApi.parseSrtOrVtt(srt)
-                }
-            } else {
-                HlsMediaHelper.transcribeHlsEpisode(
-                    context = context,
-                    hlsUrl = url,
-                    referer = ref,
-                    preferAudioLang = prefAudio,
-                    langOverride = expectedLang,
-                    translateToEn = translateToEn,
-                    cacheKey = targetKey,
-                    forceRefresh = forceRefresh,
-                    onPartialCues = onPartial,
-                    onStatus = postStatus,
-                )
-            }
-            if (asrRunId != myRunId || latestAsrCacheKey != targetKey) return@launch
-            asrRunning = false
-            res.onSuccess { cues ->
-                aiSubCues = cues
-                asrCompletedKey = targetKey
-                if (aiSubSelected) {
-                    subCues = cues
-                    subEnabled = true
-                }
-                asrStatus = "ИИ Whisper ($asrLangBadge): ${cues.size} реплик"
-            }.onFailure { err ->
-                if (err !is kotlinx.coroutines.CancellationException) {
-                    android.util.Log.e("AniPlayerASR", "Whisper ASR failed", err)
-                    val msg = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
-                    asrStatus = "Ошибка: $msg"
-                }
-            }
-        }
+        asrRunning = true
+        asrStatus = "Запуск Whisper (${activeModel.name}, $asrLangBadge)..."
+        AsrSessionManager.start(
+            context = context,
+            req = AsrRequest(
+                cacheKey = asrCacheKey,
+                modelName = activeModel.name,
+                langBadge = asrLangBadge,
+                offlineFilePath = offlineFilePath,
+                hlsUrl = url,
+                referer = activeReferer,
+                preferAudioLang = prefAudio,
+                expectedLang = effectiveAsrLang,
+                translateToEn = settings.whisperTranslateToEn,
+                forceRefresh = forceRefresh,
+            ),
+        )
     }
 
     // Automatically re-transcribe immediately whenever AI track, stream URL, dub mode, language, or translate flag changes
     LaunchedEffect(aiSubSelected, activeUrl, activeReferer, asrCacheKey, offlineFilePath) {
         if (!aiSubSelected) {
-            if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
-            asrJob?.cancel()
-            asrRunning = false
             return@LaunchedEffect
         }
         val url = activeUrl ?: return@LaunchedEffect
@@ -534,6 +498,15 @@ fun WatchScreen(
         if (asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty()) {
             subCues = aiSubCues
             subEnabled = true
+            return@LaunchedEffect
+        }
+        val bg = AsrSessionManager.state.value
+        if (bg.running && bg.cacheKey == asrCacheKey) {
+            if (bg.cues.isNotEmpty()) {
+                aiSubCues = bg.cues
+                subCues = bg.cues
+                subEnabled = true
+            }
             return@LaunchedEffect
         }
         subCues = emptyList()
@@ -698,8 +671,7 @@ fun WatchScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            if (WhisperNative.isLoaded) WhisperNative.nativeCancelActive()
-            asrJob?.cancel()
+            // Do NOT cancel AsrForegroundService on dispose/minimize so background transcription keeps running!
             val ep = latestEp
             if (ep != null) {
                 latestSaveProgress(ep.number, latestAudioMode, player.currentPosition / 1000.0, durationSec)
@@ -2014,43 +1986,58 @@ fun WatchScreen(
                 HorizontalDivider(color = pal.border)
                 if (activeModel != null) {
                     if (activeUrl != null) {
-                        Button(
-                            onClick = {
-                                val wasSelected = aiSubSelected
-                                aiSubSelected = true
-                                selectedSubIdx = -1
-                                subEnabled = true
-                                // Avoid double-triggering LaunchedEffect when transitioning false -> true
-                                if (wasSelected) {
-                                    runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty() || asrCompletedKey == asrCacheKey)
-                                }
-                            },
-                            enabled = !asrRunning,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (asrRunning) pal.surface3 else pal.accent,
-                                contentColor = if (asrRunning) pal.muted else pal.accentFg,
-                                disabledContainerColor = pal.surface3,
-                                disabledContentColor = pal.muted,
-                            ),
-                            shape = shape,
-                            modifier = Modifier.fillMaxWidth(),
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (asrRunning) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(15.dp),
-                                    strokeWidth = 2.dp,
-                                    color = pal.muted,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text(
-                                when {
-                                    asrRunning -> "Распознавание..."
-                                    asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
-                                    else -> "Распознать речь (${activeModel.name})"
+                            Button(
+                                onClick = {
+                                    val wasSelected = aiSubSelected
+                                    aiSubSelected = true
+                                    selectedSubIdx = -1
+                                    subEnabled = true
+                                    // Avoid double-triggering LaunchedEffect when transitioning false -> true
+                                    if (wasSelected) {
+                                        runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty() || asrCompletedKey == asrCacheKey)
+                                    }
                                 },
-                                color = if (asrRunning) pal.muted else pal.accentFg,
-                            )
+                                enabled = !asrRunning,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (asrRunning) pal.surface3 else pal.accent,
+                                    contentColor = if (asrRunning) pal.muted else pal.accentFg,
+                                    disabledContainerColor = pal.surface3,
+                                    disabledContentColor = pal.muted,
+                                ),
+                                shape = shape,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (asrRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = pal.muted,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text(
+                                    when {
+                                        asrRunning -> "Распознавание..."
+                                        asrCompletedKey == asrCacheKey && aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
+                                        else -> "Распознать речь (${activeModel.name})"
+                                    },
+                                    color = if (asrRunning) pal.muted else pal.accentFg,
+                                )
+                            }
+                            if (asrRunning) {
+                                OutlinedButton(
+                                    onClick = { AsrSessionManager.cancel(context) },
+                                    shape = shape,
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, pal.badRed.copy(alpha = 0.6f)),
+                                ) {
+                                    Text("Стоп", color = pal.badRed, fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                     asrStatus?.let { Text(it, color = if (it.startsWith("Ошибка")) pal.badRed else pal.muted, fontSize = 12.sp) }
