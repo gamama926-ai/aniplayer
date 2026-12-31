@@ -462,6 +462,30 @@ async fn try_kuhi_or_allanime(
     None
 }
 
+async fn enrich_subtitles_if_empty(
+    mut st: EngStream,
+    anilist_id: Option<u64>,
+    episode: u32,
+) -> EngStream {
+    if !st.subtitles.is_empty() {
+        return st;
+    }
+    let Some(al) = anilist_id else {
+        return st;
+    };
+    for base in configured_proxy_urls() {
+        if let Some(ProxyKind::Anivexa) = detect_proxy_kind(&base).await {
+            if let Some(sub_st) = try_anivexa(&base, al, episode, false).await {
+                if !sub_st.subtitles.is_empty() {
+                    st.subtitles = sub_st.subtitles;
+                    break;
+                }
+            }
+        }
+    }
+    st
+}
+
 /// Full multi-source ENG Dub / Original stream resolver for Desktop:
 /// Pass 1 (strictly requested audio): Direct KAA (if it actually has ENG audio when want_dub) -> ALL configured & local proxies (strictly dub/sub)
 /// Pass 2 (fallback only if Pass 1 found nothing across all sources): KAA Original -> proxies non-strict
@@ -482,7 +506,7 @@ pub async fn resolve_eng_stream(
                     l.starts_with("en") || n.contains("eng") || n.contains("dub")
                 });
                 if !want_dub || has_eng {
-                    return Ok(st);
+                    return Ok(enrich_subtitles_if_empty(st, anilist_id, episode).await);
                 }
                 // KAA only has Japanese original — keep as fallback, check ALL proxies for ENG Dub first!
                 Some(st)
@@ -536,13 +560,13 @@ pub async fn resolve_eng_stream(
             }
         };
         if let Some(st) = hit {
-            return Ok(st);
+            return Ok(enrich_subtitles_if_empty(st, anilist_id, episode).await);
         }
     }
 
     // Pass 2: only after ALL proxies failed to provide the requested audio, fall back to KAA Original or non-strict proxy
     if let Some(st) = kaa_fallback {
-        return Ok(st);
+        return Ok(enrich_subtitles_if_empty(st, anilist_id, episode).await);
     }
     for (base, kind) in &alive_proxies {
         let alt = match kind {

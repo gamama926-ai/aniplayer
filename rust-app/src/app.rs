@@ -1671,10 +1671,13 @@ impl AniPlayerApp {
             }
             return 0;
         }
+        // In ENG Dub mode: prefer English (forced or full), else first available track
         subs.iter()
-            .position(|s| s.language.starts_with("en") && s.is_forced)
+            .position(|s| s.language.starts_with("en") && !s.is_forced)
+            .or_else(|| subs.iter().position(|s| s.language.starts_with("en")))
+            .or_else(|| subs.iter().position(|s| s.title.to_lowercase().contains("eng")))
             .map(|i| i as i32)
-            .unwrap_or(-1)
+            .unwrap_or(0)
     }
 
     fn load_subtitle(&mut self, ctx: &egui::Context, idx: i32) {

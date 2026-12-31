@@ -374,9 +374,23 @@ pub async fn get_stream(slug: &str, ep_slug: &str) -> Result<EngStream, String> 
 }
 
 pub async fn fetch_subtitle_cues(url: &str, referer: &str) -> Result<Vec<SubCue>, String> {
+    let mut req = http_client().get(url);
+    if !referer.trim().is_empty() {
+        req = req.header("Referer", referer);
+    }
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                let cues = parse_subtitles(&text);
+                if !cues.is_empty() {
+                    return Ok(cues);
+                }
+            }
+        }
+    }
+    // Fallback without Referer if CDN rejected cross-origin Referer
     let text = http_client()
         .get(url)
-        .header("Referer", referer)
         .send()
         .await
         .map_err(|e| e.to_string())?
