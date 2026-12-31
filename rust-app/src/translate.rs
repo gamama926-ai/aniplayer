@@ -625,7 +625,10 @@ pub fn extract_marked_word(translated: &str) -> Option<(String, String)> {
     let open_idx = lower.find("<b>")?;
     let after_open = open_idx + 3;
     let close_rel = lower[after_open..].find("</b>")?;
-    let raw_word = translated[after_open..after_open + close_rel].trim();
+    let raw_word = lower
+        .get(after_open..after_open + close_rel)
+        .unwrap_or("")
+        .trim();
     let word = clean_word(raw_word);
     if word.is_empty() {
         return None;

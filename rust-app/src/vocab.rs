@@ -157,8 +157,8 @@ pub fn canonical_lemma(word: &str) -> String {
         }
     }
 
-    // Regular English inflection rules (conservative to avoid corrupting real roots)
-    if base.len() >= 5 {
+    // Regular English inflection rules (ASCII-only to prevent UTF-8 char-boundary panics)
+    if base.is_ascii() && base.len() >= 5 {
         if let Some(stem) = base.strip_suffix("ies") {
             return format!("{stem}y");
         }
@@ -187,7 +187,7 @@ pub fn canonical_lemma(word: &str) -> String {
             }
         }
     }
-    if base.len() >= 5 {
+    if base.is_ascii() && base.len() >= 5 {
         if let Some(stem) = base.strip_suffix("ed") {
             if stem.len() >= 3 {
                 let bytes = stem.as_bytes();

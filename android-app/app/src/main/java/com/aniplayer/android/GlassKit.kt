@@ -114,18 +114,19 @@ fun AmbientAuraBackground(pal: Palette, modifier: Modifier = Modifier) {
             .background(pal.bg)
             .drawWithContent {
                 drawContent()
+                if (size.width <= 0f || size.height <= 0f) return@drawWithContent
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(pal.accent.copy(alpha = glowAlpha), Color.Transparent),
                         center = Offset(size.width * 0.18f, size.height * 0.06f),
-                        radius = size.width * 0.95f,
+                        radius = (size.width * 0.95f).coerceAtLeast(1f),
                     )
                 )
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(pal.accent.copy(alpha = secondaryAlpha), Color.Transparent),
                         center = Offset(size.width * 0.88f, size.height * 0.52f),
-                        radius = size.width * 0.85f,
+                        radius = (size.width * 0.85f).coerceAtLeast(1f),
                     )
                 )
             }
@@ -162,10 +163,18 @@ fun FloatingGlassNavBar(
         Triple(3, Icons.Default.Settings, "Настройки"),
     )
 
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val outerHPad = if (config.screenWidthDp < 360) 8.dp else 14.dp
+
+    Box(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
     Row(
-        modifier = modifier
+        modifier = Modifier
+            .widthIn(max = 520.dp)
             .fillMaxWidth()
-            .padding(horizontal = 14.dp)
+            .padding(horizontal = outerHPad)
             .glassSurface(pal, shape = pillShape, alpha = 0.95f)
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -201,12 +210,15 @@ fun FloatingGlassNavBar(
                 Text(
                     label,
                     color = if (selected) pal.text else pal.mutedDim,
-                    fontSize = 10.sp,
+                    fontSize = if (config.screenWidthDp < 360) 9.5.sp else 10.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+    }
     }
 }
 
@@ -225,12 +237,20 @@ fun FloatingContinueMiniBar(
     val frac = if (item.duration > 10.0) (item.time / item.duration).toFloat().coerceIn(0.02f, 1f) else 0.05f
     val remMin = if (item.duration > 10.0) ((item.duration - item.time).coerceAtLeast(0.0) / 60.0).toInt() else 0
 
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val outerHPad = if (config.screenWidthDp < 360) 8.dp else 14.dp
+
     Box(
-        modifier = modifier
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+    Box(
+        modifier = Modifier
+            .widthIn(max = 520.dp)
             .fillMaxWidth()
-            .padding(horizontal = 14.dp)
-            .glassSurface(pal, shape = barShape, alpha = 0.88f, accentGlow = true)
+            .padding(horizontal = outerHPad)
             .pressScale(onClick = onResume)
+            .glassSurface(pal, shape = barShape, alpha = 0.88f, accentGlow = true)
     ) {
         Row(
             modifier = Modifier
@@ -258,7 +278,7 @@ fun FloatingContinueMiniBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val sub = if (remMin > 0) "Серия ${item.episode} • осталось $remMin мин" else "Серия ${item.episode}"
-                Text(sub, color = pal.muted, fontSize = 11.sp, maxLines = 1)
+                Text(sub, color = pal.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Box(
                 modifier = Modifier
@@ -290,5 +310,6 @@ fun FloatingContinueMiniBar(
                     .background(pal.accent)
             )
         }
+    }
     }
 }

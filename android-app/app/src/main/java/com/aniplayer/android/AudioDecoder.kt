@@ -4,6 +4,7 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -84,6 +85,7 @@ object AudioDecoder {
             val outChunk = ByteArray(16_384)
             var outChunkPos = 0
             var lastProgressMs = 0L
+            var consecutiveErrors = 0
 
             outPcmFile.parentFile?.mkdirs()
             BufferedOutputStream(FileOutputStream(outPcmFile), 65_536).use { out ->
@@ -100,13 +102,34 @@ object AudioDecoder {
                         if (inIdx >= 0) {
                             val buf = codec.getInputBuffer(inIdx)
                             if (buf != null) {
-                                val sz = extractor.readSampleData(buf, 0)
+                                buf.clear()
+                                val sz = try {
+                                    extractor.readSampleData(buf, 0)
+                                } catch (e: IllegalArgumentException) {
+                                    // Oversized or malformed packet at HLS segment boundary — skip sample
+                                    Log.w("AudioDecoder", "Skipping oversized/bad audio sample: ${e.message}")
+                                    extractor.advance()
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                    continue
+                                }
                                 if (sz < 0) {
                                     codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                     sawInputEos = true
                                 } else {
                                     val pts = extractor.sampleTime.coerceAtLeast(0L)
-                                    codec.queueInputBuffer(inIdx, 0, sz, pts, 0)
+                                    val flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) 0 else 0
+                                    try {
+                                        codec.queueInputBuffer(inIdx, 0, sz, pts, flags)
+                                        consecutiveErrors = 0
+                                    } catch (ce: MediaCodec.CodecException) {
+                                        consecutiveErrors++
+                                        Log.w("AudioDecoder", "CodecException on input: ${ce.diagnosticInfo}")
+                                        if (ce.isRecoverable && consecutiveErrors < 5) {
+                                            codec.flush()
+                                        } else {
+                                            error("Ошибка декодера аудио: ${ce.diagnosticInfo}")
+                                        }
+                                    }
                                     extractor.advance()
                                     if (durationUs > 0L) {
                                         val now = System.currentTimeMillis()
@@ -123,7 +146,21 @@ object AudioDecoder {
                     // Drain all ready output buffers per iteration (eliminates 10ms polling stalls)
                     var drainTimeout = 2_000L
                     while (!sawOutputEos && writtenSamples < maxOutSamples) {
-                        val outIdx = codec.dequeueOutputBuffer(info, drainTimeout)
+                        val outIdx = try {
+                            codec.dequeueOutputBuffer(info, drainTimeout)
+                        } catch (ce: MediaCodec.CodecException) {
+                            consecutiveErrors++
+                            Log.w("AudioDecoder", "CodecException on output: ${ce.diagnosticInfo}")
+                            if (ce.isRecoverable && consecutiveErrors < 5) {
+                                if (sawInputEos) {
+                                    sawOutputEos = true
+                                    break
+                                }
+                                codec.flush()
+                                break
+                            }
+                            error("Ошибка декодера аудио: ${ce.diagnosticInfo}")
+                        }
                         drainTimeout = 0L
                         when {
                             outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
@@ -141,10 +178,14 @@ object AudioDecoder {
                                 step = sampleRate.toDouble() / TARGET_RATE.toDouble()
                             }
                             outIdx >= 0 -> {
-                                val outBuf = codec.getOutputBuffer(outIdx)
+                                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val outBuf = if (!isConfig) codec.getOutputBuffer(outIdx) else null
                                 if (outBuf != null && info.size > 0) {
-                                    outBuf.position(info.offset)
-                                    outBuf.limit(info.offset + info.size)
+                                    outBuf.clear()
+                                    val end = (info.offset + info.size).coerceIn(0, outBuf.capacity())
+                                    val start = info.offset.coerceIn(0, end)
+                                    outBuf.limit(end)
+                                    outBuf.position(start)
                                     val ch = channels.coerceAtLeast(1)
                                     if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                                         val fb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()

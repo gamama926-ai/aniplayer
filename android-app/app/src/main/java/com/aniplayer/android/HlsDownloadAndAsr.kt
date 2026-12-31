@@ -5,11 +5,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -73,22 +75,49 @@ object HlsMediaHelper {
         return runCatching { URI(base).resolve(rel).toString() }.getOrDefault(rel)
     }
 
-    private fun fetchBytes(url: String, referer: String?, retries: Int = 3): ByteArray {
+    private val rateLimitUntilMs = AtomicLong(0L)
+
+    private fun fetchBytes(url: String, referer: String?, retries: Int = 5): ByteArray {
         var lastErr: Exception? = null
         for (attempt in 1..retries) {
             try {
+                // Respect shared cooldown if another worker recently hit HTTP 429
+                val waitMs = rateLimitUntilMs.get() - System.currentTimeMillis()
+                if (waitMs > 0L) {
+                    Thread.sleep(waitMs.coerceAtMost(15_000L))
+                }
                 val b = Request.Builder().url(url).header("User-Agent", UA)
                 if (!referer.isNullOrBlank()) {
                     b.header("Referer", referer)
                     b.header("Origin", referer.trimEnd('/'))
                 }
-                return http.newCall(b.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    resp.body?.bytes() ?: ByteArray(0)
+                val (code, retryAfterHeader, bytes) = http.newCall(b.build()).execute().use { resp ->
+                    Triple(
+                        resp.code,
+                        resp.header("Retry-After"),
+                        if (resp.isSuccessful) (resp.body?.bytes() ?: ByteArray(0)) else null,
+                    )
                 }
+                if (bytes != null) return bytes
+                if (code == 429 || code == 503) {
+                    val retrySec = retryAfterHeader?.trim()?.toLongOrNull()?.coerceIn(1L, 15L)
+                    val backoffMs = if (retrySec != null) {
+                        retrySec * 1000L
+                    } else {
+                        (1200L * attempt).coerceAtMost(8000L)
+                    }
+                    val targetUntil = System.currentTimeMillis() + backoffMs
+                    rateLimitUntilMs.updateAndGet { prev -> maxOf(prev, targetUntil) }
+                    lastErr = IllegalStateException("HTTP $code")
+                    if (attempt < retries) {
+                        Thread.sleep(backoffMs)
+                        continue
+                    }
+                }
+                error("HTTP $code")
             } catch (e: Exception) {
                 lastErr = e
-                if (attempt < retries) Thread.sleep(350L * attempt)
+                if (attempt < retries) Thread.sleep(450L * attempt)
             }
         }
         throw (lastErr ?: IllegalStateException("Ошибка сети"))
@@ -188,15 +217,20 @@ object HlsMediaHelper {
                     if (mapUri != null && initMapUrl == null) {
                         initMapUrl = resolveUrl(playlistUrl, mapUri)
                     }
-                } else if (line.startsWith("#EXT-X-KEY:") && line.contains("METHOD=AES-128")) {
-                    val keyUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
-                    if (keyUri != null) {
-                        currentKey = fetchBytes(resolveUrl(playlistUrl, keyUri), referer)
-                    }
-                    val ivHex = Regex("""IV=0x([0-9a-fA-F]+)""").find(line)?.groupValues?.get(1)
-                    currentIv = ivHex?.let { hex ->
-                        val padded = hex.padStart(32, '0').takeLast(32)
-                        ByteArray(16) { idx -> padded.substring(idx * 2, idx * 2 + 2).toInt(16).toByte() }
+                } else if (line.startsWith("#EXT-X-KEY:")) {
+                    if (line.contains("METHOD=NONE", ignoreCase = true)) {
+                        currentKey = null
+                        currentIv = null
+                    } else if (line.contains("METHOD=AES-128", ignoreCase = true)) {
+                        val keyUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
+                        if (keyUri != null) {
+                            currentKey = fetchBytes(resolveUrl(playlistUrl, keyUri), referer)
+                        }
+                        val ivHex = Regex("""IV=0x([0-9a-fA-F]+)""").find(line)?.groupValues?.get(1)
+                        currentIv = ivHex?.let { hex ->
+                            val padded = hex.padStart(32, '0').takeLast(32)
+                            ByteArray(16) { idx -> padded.substring(idx * 2, idx * 2 + 2).toInt(16).toByte() }
+                        }
                     }
                 } else if (line.isNotEmpty() && !line.startsWith("#")) {
                     val segUrl = resolveUrl(playlistUrl, line)
@@ -219,27 +253,28 @@ object HlsMediaHelper {
                 destFile
             }
             actualDest.parentFile?.mkdirs()
-            val tmp = File(actualDest.parentFile, "${actualDest.name}.part")
+            val tmp = File(actualDest.parentFile, "${actualDest.name}.${System.nanoTime()}.part")
+            try {
             FileOutputStream(tmp).use { out ->
                 if (initMapUrl != null) {
                     val initBytes = fetchBytes(initMapUrl, referer)
                     if (initBytes.isNotEmpty()) out.write(initBytes)
                 }
-                // Parallel sliding-window HLS segment download (6 concurrent connections, ordered write)
-                val sem = Semaphore(6)
+                // Parallel sliding-window HLS segment download (3 concurrent connections + 429 backoff, ordered write)
+                val sem = Semaphore(3)
                 val doneCount = AtomicInteger(0)
                 val totalSegs = segments.size
-                val windowSize = 12
+                val windowSize = 9
                 var startIdx = 0
                 while (startIdx < totalSegs) {
-                    if (!coroutineContext.isActive) error("Загрузка отменена")
+                    coroutineContext.ensureActive()
                     val endIdx = minOf(startIdx + windowSize, totalSegs)
                     val batch = coroutineScope {
                         (startIdx until endIdx).map { idx ->
                             val (segUrl, key, iv) = segments[idx]
                             async(Dispatchers.IO) {
                                 sem.withPermit {
-                                    if (!coroutineContext.isActive) error("Загрузка отменена")
+                                    coroutineContext.ensureActive()
                                     var data = fetchBytes(segUrl, referer)
                                     if (key != null && iv != null && data.isNotEmpty()) {
                                         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
@@ -267,6 +302,10 @@ object HlsMediaHelper {
             }
             onProgress(1f)
             actualDest
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
         }
     }
 
@@ -310,7 +349,7 @@ object HlsMediaHelper {
                 return Result.success(cached)
             }
         }
-        val baseFile = File(context.cacheDir, "asr_ep_${hlsUrl.hashCode()}.ts")
+        val baseFile = File(context.cacheDir, "asr_ep_${hlsUrl.hashCode()}_${System.nanoTime()}.ts")
         var downloadedFile: File? = null
         return try {
             onStatus("Загрузка аудио серии...")

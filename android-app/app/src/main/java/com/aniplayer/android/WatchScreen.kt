@@ -4,13 +4,22 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,9 +39,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +89,10 @@ fun WatchScreen(
     val activity = context as? Activity
     val config = androidx.compose.ui.platform.LocalConfiguration.current
     val isInPip = remember(config, activity) { activity?.isInPictureInPictureMode == true }
+    val supportsPip = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var currentEpNum by remember(release.id) { mutableIntStateOf(initialEpisode.coerceAtLeast(1)) }
@@ -84,9 +100,10 @@ fun WatchScreen(
         release.episodes.find { it.number == currentEpNum } ?: release.episodes.firstOrNull()
     }
     var audioMode by remember { mutableStateOf(initialMode.ifBlank { settings.defaultMode }) }
-    var selectedQuality by remember(currentEp) {
-        mutableStateOf(currentEp?.availableQualities()?.firstOrNull()?.first)
+    var selectedQuality by remember(currentEp, audioMode) {
+        mutableStateOf(if (audioMode == "ru_dub") currentEp?.availableQualities()?.firstOrNull()?.first else null)
     }
+    var hlsVideoQualities by remember(release.id, currentEpNum, audioMode) { mutableStateOf<List<Int>>(emptyList()) }
     var epRangeIdx by remember(release.id) { mutableIntStateOf(0) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var isFullscreen by remember { mutableStateOf(false) }
@@ -126,8 +143,8 @@ fun WatchScreen(
     var asrStatus by remember { mutableStateOf<String?>(null) }
     var asrJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadedMediaUrl by remember { mutableStateOf<String?>(null) }
-    var preloadedNextEp by remember(release.id) { mutableStateOf<Pair<Int, AniZoneStream>?>(null) }
-    var preloadingNextNum by remember(release.id) { mutableIntStateOf(-1) }
+    var preloadedNextEp by remember(release.id, audioMode) { mutableStateOf<Pair<Int, AniZoneStream>?>(null) }
+    var preloadingNextNum by remember(release.id, audioMode) { mutableIntStateOf(-1) }
     var streamViaProxy by remember { mutableStateOf(false) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var gestureHud by remember { mutableStateOf<String?>(null) }
@@ -162,6 +179,24 @@ fun WatchScreen(
     }
 
     val player = remember { ExoPlayer.Builder(context).build() }
+    val latestEp by rememberUpdatedState(currentEp)
+    val latestSaveProgress by rememberUpdatedState(onSaveProgress)
+    val latestAudioMode by rememberUpdatedState(audioMode)
+
+    // Pause playback & save progress when user backgrounds the app (unless in PiP mode)
+    DisposableEffect(lifecycleOwner, player, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && activity?.isInPictureInPictureMode != true) {
+                player.pause()
+                val ep = latestEp
+                if (ep != null && player.currentPosition > 2000L) {
+                    latestSaveProgress(ep.number, latestAudioMode, player.currentPosition / 1000.0, durationSec)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Proper Android Back gesture: exit fullscreen first, then save progress & leave watch screen
     BackHandler {
@@ -176,11 +211,12 @@ fun WatchScreen(
         }
     }
 
-    // Resolve AniZone stream + subtitles when ENG Dub or Original is selected (with EngProxyApi fallback)
-    val needsEngStream = offlineFilePath == null && audioMode != "ru_dub"
-    LaunchedEffect(release.id, currentEpNum, needsEngStream, settings.engProxyUrl) {
+    // Resolve external stream (KAA -> ENG Proxy -> AniZone) when ENG/Original is selected OR when RU Dub episode is missing on AniLibria!
+    val ruUrlForCurrentEp = currentEp?.urlForQuality(selectedQuality)
+    val needsExternalStream = offlineFilePath == null && (audioMode != "ru_dub" || ruUrlForCurrentEp == null)
+    LaunchedEffect(release.id, currentEpNum, needsExternalStream, audioMode, settings.engProxyUrl) {
         if (offlineFilePath != null) return@LaunchedEffect
-        if (!needsEngStream) {
+        if (!needsExternalStream) {
             anizoneStream = null
             streamViaProxy = false
             subTracks = emptyList()
@@ -194,7 +230,7 @@ fun WatchScreen(
             val st = pre.second
             anizoneStream = st
             subTracks = st.subtitles
-            streamNotice = null
+            streamNotice = if (audioMode == "ru_dub") "На AniLibria нет серии $currentEpNum — включён резервный поток (KAA)" else null
             preloadedNextEp = null
             if (!aiSubSelected) {
                 val defIdx = st.subtitles.indexOfFirst {
@@ -209,40 +245,83 @@ fun WatchScreen(
             }
             return@LaunchedEffect
         }
-        streamNotice = "Поиск ENG/Оригинал потока (KAA)..."
+        // Clear previous episode/mode stream immediately so ASR never transcribes a stale URL!
+        anizoneStream = null
+        streamViaProxy = false
+        subTracks = emptyList()
+        selectedSubIdx = -1
+        streamNotice = if (audioMode == "ru_dub") {
+            "На AniLibria нет серии $currentEpNum — ищу на KAA..."
+        } else {
+            "Поиск ENG/Оригинал потока (KAA)..."
+        }
+        val wantDubNow = audioMode == "eng_dub"
         val kaaRes = KaaDirectApi.getStream(
             titleEn = release.titleEn,
             titleRu = release.titleRu,
             year = release.year,
             episode = currentEpNum,
-            wantDub = audioMode == "eng_dub",
+            wantDub = wantDubNow,
         )
 
+        val kaaStream = kaaRes.getOrNull()
+        val kaaMatchesRequested = kaaStream != null && (!wantDubNow || kaaStream.hasEngAudio)
+
         var usedProxy = false
-        val finalRes = if (kaaRes.isSuccess) {
+        val finalRes: Result<AniZoneStream> = if (kaaMatchesRequested) {
             kaaRes
         } else {
-            streamNotice = "KAA не нашёл — пробую AniZone..."
-            val slug = anizoneSlug ?: AniZoneApi.findSlug(release.titleEn, release.titleRu).also { anizoneSlug = it }
-            val azRes = if (slug != null) {
-                AniZoneApi.getStream(slug, currentEpNum)
-            } else {
-                kaaRes
-            }
-            if (azRes.isSuccess) {
-                azRes
-            } else if (settings.engProxyUrl.isNotBlank()) {
-                usedProxy = true
-                streamNotice = "Поиск через ENG-прокси..."
-                EngProxyApi.getStream(
+            // 1. First search ALL configured ENG proxies strictly for the selected audio (ENG Dub or Original)
+            var proxyHit: Result<AniZoneStream>? = null
+            if (settings.engProxyUrl.isNotBlank()) {
+                streamNotice = if (wantDubNow && kaaStream != null) {
+                    "На KAA нет ENG Dub — ищу ENG Dub на всех прокси..."
+                } else {
+                    "На KAA нет серии $currentEpNum — ищу на всех прокси..."
+                }
+                val strictRes = EngProxyApi.getStream(
                     proxyBaseUrl = settings.engProxyUrl,
                     titleEn = release.titleEn,
                     titleRu = release.titleRu,
                     episode = currentEpNum,
-                    wantDub = audioMode == "eng_dub",
+                    wantDub = wantDubNow,
+                    strictAudio = true,
+                    year = release.year,
                 )
-            } else {
-                kaaRes
+                if (strictRes.isSuccess) {
+                    usedProxy = true
+                    proxyHit = strictRes
+                }
+            }
+            // 2. If still not found strictly, try AniZone (only if slug known)
+            val azHit: Result<AniZoneStream>? = if (proxyHit == null && !anizoneSlug.isNullOrBlank()) {
+                streamNotice = "Пробую AniZone..."
+                AniZoneApi.getStream(anizoneSlug!!, currentEpNum).takeIf { it.isSuccess }
+            } else null
+
+            // 3. Only AFTER checking KAA + ALL proxies for the selected audio, fall back to KAA Original or proxy non-strict
+            when {
+                proxyHit != null -> proxyHit
+                azHit != null -> azHit
+                kaaStream != null -> Result.success(kaaStream)
+                settings.engProxyUrl.isNotBlank() -> {
+                    val looseRes = EngProxyApi.getStream(
+                        proxyBaseUrl = settings.engProxyUrl,
+                        titleEn = release.titleEn,
+                        titleRu = release.titleRu,
+                        episode = currentEpNum,
+                        wantDub = wantDubNow,
+                        strictAudio = false,
+                        year = release.year,
+                    )
+                    if (looseRes.isSuccess) {
+                        usedProxy = true
+                        looseRes
+                    } else {
+                        kaaRes
+                    }
+                }
+                else -> kaaRes
             }
         }
 
@@ -250,10 +329,10 @@ fun WatchScreen(
             anizoneStream = st
             streamViaProxy = usedProxy
             subTracks = st.subtitles
-            streamNotice = if (audioMode == "eng_dub" && !st.hasEngAudio) {
-                "У этого тайтла нет ENG Dub — включён Оригинал"
-            } else {
-                null
+            streamNotice = when {
+                audioMode == "ru_dub" -> "На AniLibria нет серии $currentEpNum — включён резервный поток (${if (usedProxy) "Прокси" else "KAA"})"
+                audioMode == "eng_dub" && !st.hasEngAudio -> "ENG Dub не найден на KAA и прокси — включён Оригинал"
+                else -> null
             }
             if (!aiSubSelected) {
                 val defIdx = st.subtitles.indexOfFirst {
@@ -268,15 +347,20 @@ fun WatchScreen(
             }
         }.onFailure { err ->
             anizoneStream = null
-            streamNotice = err.message
+            streamNotice = if (audioMode != "ru_dub" && ruUrlForCurrentEp != null) {
+                "Серия $currentEpNum не найдена на KAA — включён резервный поток (AniLibria)"
+            } else {
+                err.message
+            }
         }
     }
 
-    // Active playback URL (offline file, AniZone HLS, or AniLibria HLS)
+    // Active playback URL with automatic cross-API fallback (KAA/Proxy <-> AniLibria)
+    val usingExternalStream = offlineFilePath == null && anizoneStream != null && (audioMode != "ru_dub" || ruUrlForCurrentEp == null)
     val activeUrl: String? = when {
         offlineFilePath != null -> offlineFilePath
-        audioMode != "ru_dub" -> anizoneStream?.masterUrl
-        else -> currentEp?.urlForQuality(selectedQuality)
+        usingExternalStream -> anizoneStream?.masterUrl
+        else -> ruUrlForCurrentEp
     }
     var asrLangPref by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
     val effectiveAsrLang = if (asrLangPref == "auto") {
@@ -297,8 +381,9 @@ fun WatchScreen(
         }
         if (settings.whisperTranslateToEn && effectiveAsrLang != "en") "$src → EN" else src
     }
-    val activeReferer: String? = if (offlineFilePath == null && audioMode != "ru_dub") anizoneStream?.referer else null
+    val activeReferer: String? = if (usingExternalStream) anizoneStream?.referer else null
     val asrCacheKey = "${release.id}_ep${currentEpNum}_${audioMode}_${effectiveAsrLang}_${if (settings.whisperTranslateToEn) "tr" else "orig"}"
+    val latestAsrCacheKey by rememberUpdatedState(asrCacheKey)
     var appliedInitialSeek by remember(release.id, currentEpNum) { mutableStateOf(false) }
 
     fun runWhisperAsr(forceRefresh: Boolean = false) {
@@ -340,13 +425,23 @@ fun WatchScreen(
         }
         val expectedLang = effectiveAsrLang
         val translateToEn = settings.whisperTranslateToEn
+        val mainHandler = Handler(Looper.getMainLooper())
         asrJob = scope.launch {
+            val postStatus: (String) -> Unit = { st ->
+                mainHandler.post {
+                    if (latestAsrCacheKey == targetKey) asrStatus = st
+                }
+            }
             val onPartial: (List<SubtitleCue>) -> Unit = { partial ->
-                if (partial.isNotEmpty() && asrCacheKey == targetKey) {
-                    aiSubCues = partial
-                    if (aiSubSelected) {
-                        subCues = partial
-                        subEnabled = true
+                if (partial.isNotEmpty()) {
+                    mainHandler.post {
+                        if (latestAsrCacheKey == targetKey) {
+                            aiSubCues = partial
+                            if (aiSubSelected) {
+                                subCues = partial
+                                subEnabled = true
+                            }
+                        }
                     }
                 }
             }
@@ -356,7 +451,7 @@ fun WatchScreen(
                     mediaFilePath = offline,
                     langOverride = expectedLang,
                     translateToEn = translateToEn,
-                    onStatus = { st -> if (asrCacheKey == targetKey) asrStatus = st },
+                    onStatus = postStatus,
                     onPartialSrt = { srt -> onPartial(AnimeApi.parseSrtOrVtt(srt)) },
                 ).map { srt ->
                     HlsMediaHelper.saveCachedAsr(context, targetKey, srt)
@@ -372,11 +467,10 @@ fun WatchScreen(
                     translateToEn = translateToEn,
                     cacheKey = if (forceRefresh) null else targetKey,
                     onPartialCues = onPartial,
-                ) { st ->
-                    if (asrCacheKey == targetKey) asrStatus = st
-                }
+                    onStatus = postStatus,
+                )
             }
-            if (asrCacheKey != targetKey) return@launch
+            if (latestAsrCacheKey != targetKey) return@launch
             asrRunning = false
             res.onSuccess { cues ->
                 aiSubCues = cues
@@ -388,7 +482,9 @@ fun WatchScreen(
                 asrStatus = "ИИ Whisper ($asrLangBadge): ${cues.size} реплик"
             }.onFailure { err ->
                 if (err !is kotlinx.coroutines.CancellationException) {
-                    asrStatus = "Ошибка: ${err.message}"
+                    android.util.Log.e("AniPlayerASR", "Whisper ASR failed", err)
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    asrStatus = "Ошибка: $msg"
                 }
             }
         }
@@ -473,6 +569,7 @@ fun WatchScreen(
             } else {
                 MediaItem.fromUri(url)
             }
+            player.trackSelectionParameters = TrackSelectionParameters.Builder(context).build()
             player.setMediaItem(item)
         }
         player.prepare()
@@ -498,7 +595,10 @@ fun WatchScreen(
 
             if (subEnabled && subCues.isNotEmpty()) {
                 val adj = posMs + settings.subOffsetMs
-                activeSubText = subCues.firstOrNull { adj in it.startMs..it.endMs }?.text.orEmpty()
+                activeSubText = subCues
+                    .filter { adj in it.startMs..it.endMs }
+                    .take(2)
+                    .joinToString("\n") { it.text }
             } else {
                 activeSubText = ""
             }
@@ -517,12 +617,12 @@ fun WatchScreen(
                 }
             }
 
-            // Save progress every 5 seconds
-            if (tick % 20 == 0 && currentEp != null && currentPosSec > 2.0) {
+            // Save progress every 5 seconds (50 ticks * 100ms)
+            if (tick % 50 == 0 && currentEp != null && currentPosSec > 2.0) {
                 onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
             }
             tick++
-            delay(250)
+            delay(100)
         }
     }
 
@@ -540,6 +640,21 @@ fun WatchScreen(
                 }
             }
 
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                val heights = LinkedHashSet<Int>()
+                for (group in tracks.groups) {
+                    if (group.type == androidx.media3.common.C.TRACK_TYPE_VIDEO) {
+                        for (i in 0 until group.length) {
+                            val h = group.getTrackFormat(i).height
+                            if (h > 0) heights.add(h)
+                        }
+                    }
+                }
+                if (heights.isNotEmpty()) {
+                    hlsVideoQualities = heights.sortedDescending()
+                }
+            }
+
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 val causeMsg = error.cause?.message ?: error.errorCodeName
                 playerErrorMsg = "Ошибка воспроизведения: $causeMsg"
@@ -552,8 +667,18 @@ fun WatchScreen(
     DisposableEffect(Unit) {
         onDispose {
             asrJob?.cancel()
-            if (currentEp != null) {
-                onSaveProgress(currentEp.number, audioMode, player.currentPosition / 1000.0, durationSec)
+            val ep = latestEp
+            if (ep != null) {
+                latestSaveProgress(ep.number, latestAudioMode, player.currentPosition / 1000.0, durationSec)
+            }
+            activity?.window?.let { win ->
+                val lp = win.attributes
+                if (lp.screenBrightness >= 0f) {
+                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    win.attributes = lp
+                }
+                WindowCompat.getInsetsController(win, win.decorView)
+                    .show(WindowInsetsCompat.Type.systemBars())
             }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             player.release()
@@ -576,159 +701,130 @@ fun WatchScreen(
         null
     }
 
-    // Background next-episode preload ~75s before end (just like Desktop!)
-    LaunchedEffect(currentPosSec, durationSec, currentEpNum, audioMode, anizoneSlug, settings.engProxyUrl) {
-        if (offlineFilePath != null || audioMode == "ru_dub") return@LaunchedEffect
+    // Background next-episode preload ~75s before end (derived boolean avoids 100ms cancellation!)
+    val nearEpisodeEnd = durationSec > 120.0 && (durationSec - currentPosSec) <= 75.0
+    LaunchedEffect(nearEpisodeEnd, currentEpNum, audioMode, settings.engProxyUrl) {
+        if (!nearEpisodeEnd || offlineFilePath != null || audioMode == "ru_dub") return@LaunchedEffect
         val nextNum = currentEpNum + 1
-        if (durationSec > 120.0 && (durationSec - currentPosSec) <= 75.0 &&
-            preloadingNextNum != nextNum && preloadedNextEp?.first != nextNum &&
+        if (preloadingNextNum != nextNum && preloadedNextEp?.first != nextNum &&
             release.episodes.any { it.number == nextNum }
         ) {
             preloadingNextNum = nextNum
-            val slug = anizoneSlug
-            val res = if (slug != null) {
-                AniZoneApi.getStream(slug, nextNum)
-            } else {
-                Result.failure(IllegalStateException("no slug"))
-            }
-            val finalPre = if (res.isSuccess) {
-                res
+            val kaaPre = KaaDirectApi.getStream(
+                titleEn = release.titleEn,
+                titleRu = release.titleRu,
+                year = release.year,
+                episode = nextNum,
+                wantDub = audioMode == "eng_dub",
+            )
+            val finalPre = if (kaaPre.isSuccess) {
+                kaaPre
             } else if (settings.engProxyUrl.isNotBlank()) {
-                EngProxyApi.getStream(settings.engProxyUrl, release.titleEn, release.titleRu, nextNum, audioMode == "eng_dub")
+                EngProxyApi.getStream(
+                    proxyBaseUrl = settings.engProxyUrl,
+                    titleEn = release.titleEn,
+                    titleRu = release.titleRu,
+                    episode = nextNum,
+                    wantDub = audioMode == "eng_dub",
+                    year = release.year,
+                )
             } else {
-                res
+                kaaPre
             }
             finalPre.onSuccess { st -> preloadedNextEp = nextNum to st }
         }
     }
 
     val shape = RoundedCornerShape(7.dp)
+    val hideChrome = isFullscreen || isInPip
+    val isLandscapeSplit = !hideChrome && (
+        config.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+            config.screenWidthDp > config.screenHeightDp
+        )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(pal.bg)
-    ) {
-        // Top bar (hidden in fullscreen and Picture-in-Picture, padded below status bar in portrait)
-        val hideChrome = isFullscreen || isInPip
-        if (!hideChrome) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(pal.surface)
-                    .statusBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = {
-                    if (currentEp != null) {
-                        onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
-                    }
-                    onBack()
-                }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = pal.text)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        release.titleRu,
-                        color = pal.text,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (currentEp != null) {
-                        val subMeta = if (streamViaProxy) "Серия ${currentEp.number} • через прокси" else "Серия ${currentEp.number}"
-                        Text(
-                            subMeta,
-                            color = if (streamViaProxy) pal.success else pal.muted,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-                TextButton(onClick = { showBookmarkMenu = true }) {
-                    Text(
-                        bookmarkLabel(currentBookmarkStatus),
-                        color = if (currentBookmarkStatus != null) pal.accent else pal.muted,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
-        }
-
-        // Video player container + clickable subtitle overlay + OP/ED skip + fullscreen button
-        Box(
-            modifier = if (hideChrome) {
-                Modifier.fillMaxSize().background(Color.Black)
-            } else {
-                Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
-            }
-        ) {
-            var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    @Composable
+    fun VideoPlayerBox(boxModifier: Modifier) {
+        Box(modifier = boxModifier) {
+            val audioMgr = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = true
-                        playerViewRef = this
+                        var startX = 0f
+                        var startY = 0f
+                        var lastY = 0f
+                        var verticalDragging = false
+                        val gd = GestureDetector(
+                            ctx,
+                            object : GestureDetector.SimpleOnGestureListener() {
+                                override fun onDoubleTap(e: MotionEvent): Boolean {
+                                    val w = width.coerceAtLeast(1)
+                                    val deltaMs = if (e.x < w / 2f) -10_000L else 10_000L
+                                    val nextPos = (player.currentPosition + deltaMs).coerceAtLeast(0L)
+                                    player.seekTo(nextPos)
+                                    gestureHud = if (deltaMs < 0) "« −10 с" else "+10 с »"
+                                    return true
+                                }
+                            }
+                        )
+                        // Native touch listener: returns false on normal taps so Pause/Play/Seekbar always work!
+                        setOnTouchListener { v, event ->
+                            if (gd.onTouchEvent(event)) return@setOnTouchListener true
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    startX = event.x
+                                    startY = event.y
+                                    lastY = event.y
+                                    verticalDragging = false
+                                    false
+                                }
+                                MotionEvent.ACTION_MOVE -> {
+                                    val dx = kotlin.math.abs(event.x - startX)
+                                    val dyTotal = kotlin.math.abs(event.y - startY)
+                                    if (!verticalDragging && dyTotal > 32f && dyTotal > dx * 1.5f) {
+                                        verticalDragging = true
+                                    }
+                                    if (verticalDragging) {
+                                        val stepDy = lastY - event.y
+                                        if (kotlin.math.abs(stepDy) >= 24f) {
+                                            val sign = if (stepDy > 0f) 1 else -1
+                                            lastY = event.y
+                                            val isLeft = startX < v.width / 2f
+                                            if (isLeft) {
+                                                val win = activity?.window
+                                                if (win != null) {
+                                                    val lp = win.attributes
+                                                    val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                                    val next = (cur + sign * 0.06f).coerceIn(0.05f, 1.0f)
+                                                    lp.screenBrightness = next
+                                                    win.attributes = lp
+                                                    gestureHud = "Яркость ${(next * 100).toInt()}%"
+                                                }
+                                            } else if (audioMgr != null) {
+                                                val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                                val curVol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                                val nextVol = (curVol + sign).coerceIn(0, maxVol)
+                                                audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                                gestureHud = "Громкость ${(nextVol * 100) / maxVol}%"
+                                            }
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                    val wasDrag = verticalDragging
+                                    verticalDragging = false
+                                    wasDrag
+                                }
+                                else -> false
+                            }
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
-            )
-
-            // Mobile video gestures: single-tap toggles PlayerView controls, double-tap (±10s), vertical drag (brightness/volume)
-            val audioMgr = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(player) {
-                        detectTapGestures(
-                            onTap = {
-                                val pv = playerViewRef
-                                if (pv != null) {
-                                    if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
-                                }
-                            },
-                            onDoubleTap = { offset ->
-                                val deltaMs = if (offset.x < size.width / 2f) -10_000L else 10_000L
-                                val nextPos = (player.currentPosition + deltaMs).coerceAtLeast(0L)
-                                player.seekTo(nextPos)
-                                gestureHud = if (deltaMs < 0) "« −10 с" else "+10 с »"
-                            },
-                        )
-                    }
-                    .pointerInput(activity, audioMgr) {
-                        var isLeft = true
-                        var dragAcc = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { start ->
-                                isLeft = start.x < size.width / 2f
-                                dragAcc = 0f
-                            },
-                            onVerticalDrag = { _, dragAmount ->
-                                dragAcc += -dragAmount
-                                if (kotlin.math.abs(dragAcc) < 18f) return@detectVerticalDragGestures
-                                val stepSign = if (dragAcc > 0f) 1 else -1
-                                dragAcc = 0f
-                                if (isLeft) {
-                                    val win = activity?.window ?: return@detectVerticalDragGestures
-                                    val lp = win.attributes
-                                    val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
-                                    val next = (cur + stepSign * 0.06f).coerceIn(0.05f, 1.0f)
-                                    lp.screenBrightness = next
-                                    win.attributes = lp
-                                    gestureHud = "Яркость ${(next * 100).toInt()}%"
-                                } else if (audioMgr != null) {
-                                    val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                    val curVol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                    val nextVol = (curVol + stepSign).coerceIn(0, maxVol)
-                                    audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
-                                    gestureHud = "Громкость ${(nextVol * 100) / maxVol}%"
-                                }
-                            },
-                        )
-                    }
             )
 
             // Gesture HUD pill (brightness / volume / ±10s)
@@ -749,10 +845,11 @@ fun WatchScreen(
             if (!isInPip) Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
                     .padding(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (activity != null) {
+                if (activity != null && supportsPip) {
                     IconButton(
                         onClick = {
                             runCatching {
@@ -797,14 +894,15 @@ fun WatchScreen(
                 }
             }
 
-            // Skip OP/ED button
-            if (skipTargetSec != null) {
+            // Skip OP/ED button (hidden in PiP)
+            if (skipTargetSec != null && !isInPip) {
                 Button(
                     onClick = { player.seekTo((skipTargetSec.second * 1000.0).toLong()) },
                     colors = ButtonDefaults.buttonColors(containerColor = pal.surface.copy(alpha = 0.9f)),
                     shape = shape,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
                         .padding(end = 12.dp, bottom = 56.dp),
                 ) {
                     Text(skipTargetSec.first, color = pal.text, fontSize = 12.sp)
@@ -813,11 +911,13 @@ fun WatchScreen(
 
             // Compact floating toast pill inside video (e.g. after triple-tap save)
             val toastMsg = floatingToast
-            if (toastMsg != null) {
+            if (toastMsg != null && !isInPip) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
+                        .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
+                        .padding(top = 12.dp, start = 12.dp, end = 92.dp)
+                        .widthIn(max = 260.dp)
                         .clip(shape)
                         .background(pal.surface.copy(alpha = 0.94f))
                         .border(1.dp, pal.success, shape)
@@ -828,183 +928,212 @@ fun WatchScreen(
                         color = pal.text,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            // Floating word + full sentence translation popover INSIDE the video frame (long-press on word)
-            val activeTappedWord = tappedWord
-            if (activeTappedWord != null) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(
-                            start = 12.dp,
-                            end = 12.dp,
-                            bottom = if (isFullscreen) 72.dp else 44.dp,
-                        )
-                        .widthIn(max = 370.dp)
-                        .clip(shape)
-                        .background(pal.surface.copy(alpha = 0.96f))
-                        .border(1.dp, pal.borderStrong, shape)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // Unified bottom stack: translation popover ALWAYS sits cleanly ABOVE subtitles (never overlaps!)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
+                    .padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        bottom = if (isInPip) 6.dp else if (isFullscreen) 24.dp else 10.dp,
+                    ),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Floating word + full sentence translation popover INSIDE the video frame (long-press on word)
+                val activeTappedWord = tappedWord
+                if (activeTappedWord != null && !isInPip) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 370.dp)
+                            .clip(shape)
+                            .background(pal.surface.copy(alpha = 0.96f))
+                            .border(1.dp, pal.borderStrong, shape)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    activeTappedWord,
+                                    color = pal.text,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    tappedWordTr ?: "Перевод...",
+                                    color = pal.accent,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(pal.accent)
+                                    .clickable {
+                                        onSaveWordToVocab(
+                                            activeTappedWord,
+                                            tappedWordTr.orEmpty(),
+                                            tappedContext,
+                                            tappedSentenceTr.orEmpty(),
+                                            currentEp?.number ?: 1,
+                                            (currentPosSec * 1000.0).toLong(),
+                                        )
+                                        floatingToast = "Добавлено в словарь: $activeTappedWord"
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("В словарь", color = pal.accentFg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(pal.surface2)
+                                    .clickable {
+                                        tappedWord = null
+                                        player.play()
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("✕", color = pal.muted, fontSize = 12.sp)
+                            }
+                        }
+                        val sentTr = tappedSentenceTr
+                        if (!sentTr.isNullOrBlank()) {
+                            HorizontalDivider(color = pal.border)
                             Text(
-                                activeTappedWord,
-                                color = pal.text,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                tappedWordTr ?: "Перевод...",
-                                color = pal.accent,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
+                                sentTr,
+                                color = pal.muted,
+                                fontSize = 12.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Box(
-                            Modifier
-                                .clip(shape)
-                                .background(pal.accent)
-                                .clickable {
-                                    onSaveWordToVocab(
-                                        activeTappedWord,
-                                        tappedWordTr.orEmpty(),
-                                        tappedContext,
-                                        tappedSentenceTr.orEmpty(),
-                                        currentEp?.number ?: 1,
-                                        (currentPosSec * 1000.0).toLong(),
-                                    )
-                                    floatingToast = "Добавлено в словарь: $activeTappedWord"
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("В словарь", color = pal.accentFg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Box(
-                            Modifier
-                                .clip(shape)
-                                .background(pal.surface2)
-                                .clickable {
-                                    tappedWord = null
-                                    player.play()
-                                }
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
-                        ) {
-                            Text("✕", color = pal.muted, fontSize = 12.sp)
-                        }
-                    }
-                    val sentTr = tappedSentenceTr
-                    if (!sentTr.isNullOrBlank()) {
-                        HorizontalDivider(color = pal.border)
-                        Text(
-                            sentTr,
-                            color = pal.muted,
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
-            }
 
-            // Interactive clickable subtitle overlay (long-press = translate word + sentence, triple-tap = save to vocab)
-            if (activeSubText.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(
-                            start = 12.dp,
-                            end = 12.dp,
-                            bottom = if (isFullscreen) 24.dp else 10.dp,
+                // Interactive clickable subtitle overlay (long-press = translate word + sentence, triple-tap = save to vocab)
+                if (activeSubText.isNotBlank()) {
+                    val subSizeSp = if (isInPip) {
+                        (settings.subFontSizeSp * 0.65f).coerceIn(10f, 13f)
+                    } else if (!isFullscreen) {
+                        settings.subFontSizeSp.coerceAtMost(20f)
+                    } else {
+                        settings.subFontSizeSp
+                    }
+                    val subShadowStyle = TextStyle(
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.92f),
+                            offset = Offset(1.5f, 1.5f),
+                            blurRadius = 4f,
                         )
-                        .then(
-                            if (settings.subBgStyle == 1) {
-                                Modifier
-                                    .clip(shape)
-                                    .background(Color.Black.copy(alpha = 0.72f))
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            } else {
-                                Modifier
-                            }
-                        )
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        activeSubText.split(Regex("\\s+")).forEach { rawTok ->
-                            val clean = rawTok.trim { !it.isLetterOrDigit() && it != '\'' && it != '-' }
-                            Text(
-                                text = rawTok,
-                                color = Color.White,
-                                fontSize = settings.subFontSizeSp.sp,
-                                fontWeight = FontWeight.Medium,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.pointerInput(clean, activeSubText) {
-                                    if (clean.isEmpty()) return@pointerInput
-                                    detectTapGestures(
-                                        onLongPress = {
-                                            player.pause()
-                                            val sentenceNow = activeSubText
-                                            tappedWord = clean
-                                            tappedWordTr = null
-                                            tappedSentenceTr = null
-                                            tappedContext = sentenceNow
-                                            scope.launch {
-                                                tappedWordTr = AnimeApi.translateWord(clean)
-                                                tappedSentenceTr = AnimeApi.translateWord(sentenceNow)
-                                            }
-                                        },
-                                        onTap = {
-                                            val nowMs = System.currentTimeMillis()
-                                            if (lastTapWord == clean && (nowMs - lastTapTimeMs) <= 550L) {
-                                                tapCount += 1
-                                            } else {
-                                                lastTapWord = clean
-                                                tapCount = 1
-                                            }
-                                            lastTapTimeMs = nowMs
-                                            if (tapCount >= 3) {
-                                                tapCount = 0
-                                                val sentenceNow = activeSubText
-                                                val epNow = currentEp?.number ?: 1
-                                                val tsNow = (currentPosSec * 1000.0).toLong()
-                                                floatingToast = "Добавлено в словарь: $clean"
-                                                scope.launch {
-                                                    val wTr = AnimeApi.translateWord(clean)
-                                                    val sTr = AnimeApi.translateWord(sentenceNow)
-                                                    onSaveWordToVocab(clean, wTr, sentenceNow, sTr, epNow, tsNow)
-                                                }
-                                            }
-                                        },
-                                    )
+                    )
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (settings.subBgStyle == 1) {
+                                    Modifier
+                                        .clip(shape)
+                                        .background(Color.Black.copy(alpha = 0.72f))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                } else {
+                                    Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 }
                             )
+                    ) {
+                        val tokens = remember(activeSubText) {
+                            val hasCjk = activeSubText.any { c -> c in '\u3040'..'\u30FF' || c in '\u4E00'..'\u9FFF' }
+                            if (hasCjk && !activeSubText.contains(' ')) {
+                                activeSubText.split(Regex("(?<=[。、！？!?\\n])")).filter { it.isNotBlank() }
+                            } else {
+                                activeSubText.split(Regex("\\s+")).filter { it.isNotBlank() }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            tokens.forEach { rawTok ->
+                                val clean = rawTok.trim { !it.isLetterOrDigit() && it != '\'' && it != '-' }
+                                Text(
+                                    text = rawTok,
+                                    color = Color.White,
+                                    fontSize = subSizeSp.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center,
+                                    style = subShadowStyle,
+                                    modifier = Modifier.pointerInput(clean, activeSubText) {
+                                        if (clean.isEmpty() || isInPip) return@pointerInput
+                                        detectTapGestures(
+                                            onLongPress = {
+                                                player.pause()
+                                                val sentenceNow = activeSubText
+                                                tappedWord = clean
+                                                tappedWordTr = null
+                                                tappedSentenceTr = null
+                                                tappedContext = sentenceNow
+                                                scope.launch {
+                                                    tappedWordTr = AnimeApi.translateWord(clean)
+                                                    tappedSentenceTr = AnimeApi.translateWord(sentenceNow)
+                                                }
+                                            },
+                                            onTap = {
+                                                val nowMs = System.currentTimeMillis()
+                                                if (lastTapWord == clean && (nowMs - lastTapTimeMs) <= 550L) {
+                                                    tapCount += 1
+                                                } else {
+                                                    lastTapWord = clean
+                                                    tapCount = 1
+                                                }
+                                                lastTapTimeMs = nowMs
+                                                if (tapCount >= 3) {
+                                                    tapCount = 0
+                                                    val sentenceNow = activeSubText
+                                                    val epNow = currentEp?.number ?: 1
+                                                    val tsNow = (currentPosSec * 1000.0).toLong()
+                                                    floatingToast = "Добавлено в словарь: $clean"
+                                                    scope.launch {
+                                                        val wTr = AnimeApi.translateWord(clean)
+                                                        val sTr = AnimeApi.translateWord(sentenceNow)
+                                                        onSaveWordToVocab(clean, wTr, sentenceNow, sTr, epNow, tsNow)
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
 
-        // Everything below player (only in portrait / normal mode)
-        if (!isFullscreen) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
+    @Composable
+    fun WatchDetailsPane(paneModifier: Modifier) {
+        LazyColumn(
+            modifier = paneModifier.navigationBarsPadding(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
                 // Player controls bar: Audio mode, Quality, Speed, Subtitles
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1038,6 +1167,8 @@ fun WatchScreen(
                                         color = if (active) pal.accentFg else pal.muted,
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -1098,11 +1229,12 @@ fun WatchScreen(
                                             scope.launch {
                                                 val id = "${release.id}_${audioMode}_ep${epNum}_${System.currentTimeMillis()}"
                                                 val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
+                                                val mainHandler = Handler(Looper.getMainLooper())
                                                 val res = HlsMediaHelper.downloadHlsToTs(
                                                     hlsUrl = urlToDl,
                                                     referer = refToDl,
                                                     destFile = dest,
-                                                    onProgress = { p -> dlProgress = p },
+                                                    onProgress = { p -> mainHandler.post { dlProgress = p } },
                                                 )
                                                 dlProgress = null
                                                 res.onSuccess { f ->
@@ -1150,12 +1282,14 @@ fun WatchScreen(
                                                         dlStatus = "Пакетная загрузка: серия ${epItem.number} (${i + 1}/${nextBatch.size})"
                                                         val id = "${release.id}_${audioMode}_ep${epItem.number}_${System.currentTimeMillis()}"
                                                         val dest = File(HlsMediaHelper.downloadsDir(context), "$id.ts")
+                                                        val mainHandler = Handler(Looper.getMainLooper())
                                                         val res = HlsMediaHelper.downloadHlsToTs(
                                                             hlsUrl = epUrl,
                                                             referer = null,
                                                             destFile = dest,
                                                             onProgress = { p ->
-                                                                dlProgress = ((i + p) / nextBatch.size.toFloat()).coerceIn(0.01f, 0.99f)
+                                                                val totalP = ((i + p) / nextBatch.size.toFloat()).coerceIn(0.01f, 0.99f)
+                                                                mainHandler.post { dlProgress = totalP }
                                                             },
                                                         )
                                                         res.onSuccess { f ->
@@ -1365,6 +1499,94 @@ fun WatchScreen(
                 }
             }
         }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pal.bg)
+    ) {
+        // Top bar (hidden in fullscreen and Picture-in-Picture, padded for status bar & cutouts)
+        if (!hideChrome) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(pal.surface)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = {
+                    if (currentEp != null) {
+                        onSaveProgress(currentEp.number, audioMode, currentPosSec, durationSec)
+                    }
+                    onBack()
+                }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = pal.text)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        release.titleRu,
+                        color = pal.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (currentEp != null) {
+                        val subMeta = if (streamViaProxy) "Серия ${currentEp.number} • через прокси" else "Серия ${currentEp.number}"
+                        Text(
+                            subMeta,
+                            color = if (streamViaProxy) pal.success else pal.muted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                TextButton(onClick = { showBookmarkMenu = true }) {
+                    Text(
+                        bookmarkLabel(currentBookmarkStatus),
+                        color = if (currentBookmarkStatus != null) pal.accent else pal.muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        if (hideChrome) {
+            VideoPlayerBox(Modifier.fillMaxSize().background(Color.Black))
+        } else if (isLandscapeSplit) {
+            // Side-by-side 2-pane layout for landscape phones, foldables & tablets
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .displayCutoutPadding()
+            ) {
+                VideoPlayerBox(
+                    Modifier
+                        .weight(1.35f)
+                        .fillMaxHeight()
+                        .background(Color.Black)
+                )
+                WatchDetailsPane(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+            }
+        } else {
+            VideoPlayerBox(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(Color.Black)
+            )
+            WatchDetailsPane(Modifier.weight(1f).fillMaxWidth())
+        }
     }
 
     // Bookmark status bottom sheet
@@ -1374,7 +1596,11 @@ fun WatchScreen(
             containerColor = pal.surface,
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("Статус в библиотеке", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -1433,17 +1659,49 @@ fun WatchScreen(
             containerColor = pal.surface,
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("Качество видео", color = pal.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 val quals = if (audioMode == "ru_dub") {
                     currentEp?.availableQualities()?.map { it.first }.orEmpty()
                 } else {
-                    listOf(1080, 720, 480)
+                    hlsVideoQualities
+                }
+                if (audioMode != "ru_dub") {
+                    val isAuto = selectedQuality == null
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(if (isAuto) pal.accent else pal.surface2)
+                            .clickable {
+                                selectedQuality = null
+                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                    .clearVideoSizeConstraints()
+                                    .build()
+                                showQualitySheet = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Авто", color = if (isAuto) pal.accentFg else pal.text, fontWeight = FontWeight.Medium)
+                        if (isAuto) {
+                            Text("Выбрано", color = pal.accentFg, fontSize = 12.sp)
+                        }
+                    }
                 }
                 if (quals.isEmpty()) {
-                    Text("Для этой серии доступно только авто-качество", color = pal.muted, fontSize = 13.sp)
+                    Text(
+                        if (audioMode == "ru_dub") "Для этой серии доступно только авто-качество"
+                        else "Доступные качества появятся после загрузки потока",
+                        color = pal.muted,
+                        fontSize = 13.sp,
+                    )
                 } else {
                     quals.forEach { q ->
                         val active = selectedQuality == q
@@ -1457,6 +1715,7 @@ fun WatchScreen(
                                     if (audioMode != "ru_dub") {
                                         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                             .setMaxVideoSize(Int.MAX_VALUE, q)
+                                            .setMinVideoSize(0, (q - 40).coerceAtLeast(0))
                                             .build()
                                     }
                                     showQualitySheet = false
@@ -1486,6 +1745,7 @@ fun WatchScreen(
                 Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1626,7 +1886,13 @@ fun WatchScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Язык ИИ-субтитров (Whisper)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Язык ИИ-субтитров (Whisper)",
+                            color = pal.text,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
                         Box(
                             Modifier
                                 .clip(shape)
@@ -1719,17 +1985,30 @@ fun WatchScreen(
                                 runWhisperAsr(forceRefresh = aiSubCues.isNotEmpty())
                             },
                             enabled = !asrRunning,
-                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (asrRunning) pal.surface3 else pal.accent,
+                                contentColor = if (asrRunning) pal.muted else pal.accentFg,
+                                disabledContainerColor = pal.surface3,
+                                disabledContentColor = pal.muted,
+                            ),
                             shape = shape,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
+                            if (asrRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp,
+                                    color = pal.muted,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text(
                                 when {
                                     asrRunning -> "Распознавание..."
                                     aiSubCues.isNotEmpty() -> "Перераспознать (${activeModel.name})"
                                     else -> "Распознать речь (${activeModel.name})"
                                 },
-                                color = pal.accentFg,
+                                color = if (asrRunning) pal.muted else pal.accentFg,
                             )
                         }
                     }

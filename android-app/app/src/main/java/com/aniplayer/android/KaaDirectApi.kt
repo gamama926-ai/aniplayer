@@ -55,9 +55,9 @@ object KaaDirectApi {
                     val titleEn = o["title_en"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
                     val year = o["year"]?.jsonPrimitive?.intOrNull
                     val type = o["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val locales = o["locales"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    val locales = (o["locales"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
                     val epCount = o["episode_count"]?.jsonPrimitive?.intOrNull
-                    val posterObj = o["poster"]?.jsonObject
+                    val posterObj = o["poster"] as? JsonObject
                     val hq = posterObj?.get("hq")?.jsonPrimitive?.contentOrNull
                         ?: posterObj?.get("sm")?.jsonPrimitive?.contentOrNull
                     val posterUrl = hq?.let { "$BASE/image/poster/$it.webp" }
@@ -145,29 +145,30 @@ object KaaDirectApi {
         return out.toList()
     }
 
-    private fun scoreCandidates(
+    private fun rankCandidates(
         all: Collection<KaaCandidate>,
         knownTitles: Collection<String>,
         titleRu: String,
         year: Int?,
         wantDub: Boolean,
-    ): Pair<KaaCandidate, Int>? {
-        if (all.isEmpty()) return null
+    ): List<Pair<KaaCandidate, Int>> {
+        if (all.isEmpty()) return emptyList()
         val normTargets = knownTitles.map { norm(it) }.filter { it.isNotEmpty() }
+        val wantSeason = AnimeApi.extractSeasonNumber(titleRu, *knownTitles.toTypedArray())
         val wantOva = normTargets.any { it.contains("ova") || it.contains("special") } ||
             titleRu.lowercase().contains("ova")
+        val wantMovie = normTargets.any { it.contains("movie") } || titleRu.lowercase().contains("фильм")
 
-        var best: KaaCandidate? = null
-        var bestScore = Int.MIN_VALUE
+        val scored = mutableListOf<Pair<KaaCandidate, Int>>()
         for (c in all) {
             val nEn = norm(c.titleEn)
             val nJp = norm(c.title)
             var bestTextScore = 0
             for (t in normTargets) {
                 val s = when {
-                    nEn == t || nJp == t -> 120
-                    nEn.contains(t) || t.contains(nEn) -> 80
-                    nJp.contains(t) || t.contains(nJp) -> 75
+                    (nEn.isNotEmpty() && nEn == t) || (nJp.isNotEmpty() && nJp == t) -> 120
+                    nEn.isNotEmpty() && (nEn.contains(t) || t.contains(nEn)) -> 80
+                    nJp.isNotEmpty() && (nJp.contains(t) || t.contains(nJp)) -> 75
                     else -> {
                         val tw = t.split(" ").filter { it.length > 2 }.toSet()
                         val cw = (nEn + " " + nJp).split(" ").filter { it.length > 2 }.toSet()
@@ -177,46 +178,50 @@ object KaaDirectApi {
                 if (s > bestTextScore) bestTextScore = s
             }
             var score = bestTextScore
+            val cSeason = AnimeApi.extractSeasonNumber(c.titleEn, c.title)
+            if (cSeason != wantSeason) score -= 100
             if (year != null && c.year != null) {
                 val diff = kotlin.math.abs(year - c.year)
                 score += when (diff) {
                     0 -> 45
                     1 -> 10
-                    else -> -25
+                    else -> -60
                 }
             }
             val cIsOva = c.type.equals("ova", true) || c.type.equals("special", true) || nEn.contains("ova")
-            if (cIsOva != wantOva) score -= 40
+            val cIsMovie = c.type.equals("movie", true)
+            if (cIsOva != wantOva) score -= 45
+            if (cIsMovie != wantMovie) score -= 45
             if (wantDub && c.locales.any { it.startsWith("en", true) }) score += 20
-            if (score > bestScore) {
-                bestScore = score
-                best = c
-            }
+            scored.add(c to score)
         }
-        return best?.let { it to bestScore }
+        return scored.sortedByDescending { it.second }
     }
 
-    private fun pickBestSlug(
+    private fun pickTopSlugs(
         titleEn: String,
         titleRu: String,
         year: Int?,
         wantDub: Boolean,
-    ): String? {
+    ): List<String> {
         val knownTitles = LinkedHashSet<String>()
         if (titleEn.isNotBlank()) knownTitles.add(titleEn)
 
         val all = LinkedHashMap<String, KaaCandidate>()
         fun searchBatch(queries: List<String>) {
+            var batchAdded = 0
             for (q in queries.take(4)) {
                 val hits = fsearchRaw(q)
-                for (h in hits) all.putIfAbsent(h.slug, h)
-                if (all.size >= 10) break
+                for (h in hits) {
+                    if (all.putIfAbsent(h.slug, h) == null) batchAdded++
+                }
+                if (batchAdded >= 10) break
             }
         }
 
         // 1. Try direct titleEn variants first (fast path)
         searchBatch(expandQueryVariants(listOf(titleEn)))
-        val firstPick = scoreCandidates(all.values, knownTitles, titleRu, year, wantDub)
+        val firstPick = rankCandidates(all.values, knownTitles, titleRu, year, wantDub).firstOrNull()
 
         // 2. If nothing found OR match is weak (e.g. wrong season or shorthand like "OreGairu 2"),
         //    resolve official English & Romaji titles via AniList (and Shikimori fallback for Russian titles!)
@@ -229,7 +234,10 @@ object KaaDirectApi {
             knownTitles.addAll(alTitles)
             searchBatch(expandQueryVariants(alTitles))
         }
-        return scoreCandidates(all.values, knownTitles, titleRu, year, wantDub)?.first?.slug
+        return rankCandidates(all.values, knownTitles, titleRu, year, wantDub)
+            .filter { it.second >= 25 }
+            .take(2)
+            .map { it.first.slug }
     }
 
     private fun getJson(url: String): JsonObject? = runCatching {
@@ -258,6 +266,25 @@ object KaaDirectApi {
         }
     }.getOrNull()
 
+    private fun findEpisodeSlug(slug: String, episode: Int, wantDub: Boolean): String? {
+        val showInfo = getJson("$BASE/api/show/$slug")
+        if (showInfo?.get("type")?.jsonPrimitive?.contentOrNull == "movie") {
+            val watchUri = showInfo["watch_uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            return Regex("""(ep-\d+-[a-f0-9]+)""", RegexOption.IGNORE_CASE).find(watchUri)?.groupValues?.get(1)
+        }
+        val langs = if (wantDub) listOf("en-US", "ja-JP") else listOf("ja-JP", "en-US")
+        for (lang in langs) {
+            val epPage = getJson("$BASE/api/show/$slug/episodes?ep=$episode&lang=$lang") ?: continue
+            val arr = epPage["result"]?.jsonArray ?: continue
+            val found = arr.firstOrNull { el ->
+                el.jsonObject["episode_number"]?.jsonPrimitive?.intOrNull == episode
+            }
+            val epSlug = found?.jsonObject?.get("slug")?.jsonPrimitive?.contentOrNull
+            if (!epSlug.isNullOrBlank()) return "ep-$episode-$epSlug"
+        }
+        return null
+    }
+
     suspend fun getStream(
         titleEn: String,
         titleRu: String,
@@ -266,47 +293,44 @@ object KaaDirectApi {
         wantDub: Boolean,
     ): Result<AniZoneStream> = withContext(Dispatchers.IO) {
         runCatching {
-            val slug = pickBestSlug(titleEn, titleRu, year, wantDub)
-                ?: error("Аниме не найдено на KickAssAnime (KAA)")
+            val slugs = pickTopSlugs(titleEn, titleRu, year, wantDub)
+            if (slugs.isEmpty()) error("Аниме не найдено на KickAssAnime (KAA)")
 
-            val showInfo = getJson("$BASE/api/show/$slug")
-            val fullEpSlug: String = if (showInfo?.get("type")?.jsonPrimitive?.contentOrNull == "movie") {
-                val watchUri = showInfo["watch_uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                Regex("""(ep-\d+-[a-f0-9]+)""", RegexOption.IGNORE_CASE).find(watchUri)?.groupValues?.get(1)
-                    ?: error("Фильм не найден на KAA")
-            } else {
-                val epPage = getJson("$BASE/api/show/$slug/episodes?ep=$episode&lang=ja-JP")
-                    ?: getJson("$BASE/api/show/$slug/episodes?ep=$episode&lang=en-US")
-                    ?: error("Список серий KAA недоступен")
-                val arr = epPage["result"]?.jsonArray ?: JsonArray(emptyList())
-                val found = arr.firstOrNull { el ->
-                    el.jsonObject["episode_number"]?.jsonPrimitive?.intOrNull == episode
+            var lastErr = "Серия $episode не найдена на KAA"
+            var fallbackStream: AniZoneStream? = null
+            for (slug in slugs) {
+                val fullEpSlug = findEpisodeSlug(slug, episode, wantDub)
+                if (fullEpSlug == null) {
+                    lastErr = "Серия $episode не найдена на KAA"
+                    continue
                 }
-                val epSlug = found?.jsonObject?.get("slug")?.jsonPrimitive?.contentOrNull
-                    ?: error("Серия $episode не найдена на KAA")
-                "ep-$episode-$epSlug"
+                val epData = getJson("$BASE/api/show/$slug/episode/$fullEpSlug")
+                if (epData == null) {
+                    lastErr = "Серверы KAA для серии $episode не найдены"
+                    continue
+                }
+                val servers = epData["servers"] as? JsonArray ?: continue
+                for (el in servers) {
+                    val src = (el as? JsonObject)?.get("src")?.jsonPrimitive?.contentOrNull ?: continue
+                    val id = Regex("""[?&]id=([^&]+)""").find(src)?.groupValues?.get(1) ?: continue
+                    val m3u8 = "$HLS_BASE/$id/master.m3u8"
+                    val manifest = fetchM3u8Head(m3u8) ?: continue
+                    val hasEng = manifest.contains("LANGUAGE=\"eng\"", ignoreCase = true) ||
+                        manifest.contains("LANGUAGE=\"en\"", ignoreCase = true) ||
+                        manifest.contains("NAME=\"English\"", ignoreCase = true)
+                    val stream = AniZoneStream(
+                        masterUrl = m3u8,
+                        referer = REFERER,
+                        subtitles = emptyList(),
+                        hasEngAudio = hasEng,
+                    )
+                    if (!wantDub || hasEng) return@runCatching stream
+                    if (fallbackStream == null) fallbackStream = stream
+                }
+                lastErr = "Не удалось получить рабочий HLS с KAA для серии $episode"
             }
-
-            val epData = getJson("$BASE/api/show/$slug/episode/$fullEpSlug")
-                ?: error("Серверы KAA для серии $episode не найдены")
-            val servers = epData["servers"]?.jsonArray ?: error("Пустой список серверов KAA")
-
-            for (el in servers) {
-                val src = el.jsonObject["src"]?.jsonPrimitive?.contentOrNull ?: continue
-                val id = Regex("""[?&]id=([^&]+)""").find(src)?.groupValues?.get(1) ?: continue
-                val m3u8 = "$HLS_BASE/$id/master.m3u8"
-                val manifest = fetchM3u8Head(m3u8) ?: continue
-                val hasEng = manifest.contains("LANGUAGE=\"eng\"", ignoreCase = true) ||
-                    manifest.contains("LANGUAGE=\"en\"", ignoreCase = true) ||
-                    manifest.contains("NAME=\"English\"", ignoreCase = true)
-                return@runCatching AniZoneStream(
-                    masterUrl = m3u8,
-                    referer = REFERER,
-                    subtitles = emptyList(),
-                    hasEngAudio = hasEng,
-                )
-            }
-            error("Не удалось получить рабочий HLS с KAA для серии $episode")
+            if (fallbackStream != null) return@runCatching fallbackStream
+            error(lastErr)
         }
     }
 }

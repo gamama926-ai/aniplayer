@@ -44,7 +44,7 @@ type FnObjUnref = unsafe extern "C" fn(*mut c_void);
 type FnUtilSetArg = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
 type FnAppSinkTryPull = unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void;
 type FnAppSinkIsEos = unsafe extern "C" fn(*mut c_void) -> c_int;
-type FnGObjectSetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *const c_char);
+type FnGObjectSetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, ...);
 
 struct GstApi {
     _gst_lib: Library,
@@ -453,11 +453,11 @@ fn open_pipeline(
         (api.util_set_arg)(pipe, prop_uri.as_ptr(), uri_c.as_ptr());
 
         let prop_vsink = CString::new("video-sink").unwrap();
-        (api.g_object_set_ptr)(pipe, prop_vsink.as_ptr(), vbin, ptr::null());
+        (api.g_object_set_ptr)(pipe, prop_vsink.as_ptr(), vbin, ptr::null::<c_char>());
 
         if !asink.is_null() {
             let prop_asink = CString::new("audio-sink").unwrap();
-            (api.g_object_set_ptr)(pipe, prop_asink.as_ptr(), asink, ptr::null());
+            (api.g_object_set_ptr)(pipe, prop_asink.as_ptr(), asink, ptr::null::<c_char>());
         }
 
         let mut ms_matrix: *mut c_void = ptr::null_mut();
@@ -496,7 +496,7 @@ fn open_pipeline(
             voice_eq = (api.bin_get_by_name)(abin, CString::new("voice_eq").unwrap().as_ptr());
             apply_audio_mix(api, ms_matrix, mix_gain, voice_eq, voice_vol, bgm_vol);
             let prop_afilter = CString::new("audio-filter").unwrap();
-            (api.g_object_set_ptr)(pipe, prop_afilter.as_ptr(), abin, ptr::null());
+            (api.g_object_set_ptr)(pipe, prop_afilter.as_ptr(), abin, ptr::null::<c_char>());
         }
 
         let prop_vol = CString::new("volume").unwrap();

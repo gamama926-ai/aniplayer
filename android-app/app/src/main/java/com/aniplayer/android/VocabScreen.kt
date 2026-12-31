@@ -7,7 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -75,18 +78,27 @@ private fun damerauDistance(a: String, b: String): Int {
     return dp[n][m]
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VocabScreen(
     pal: Palette,
     vocab: List<VocabWord>,
     vocabActivity: Map<String, Int>,
     onSpeak: (String, String) -> Unit,
+    onSessionActiveChanged: (Boolean) -> Unit = {},
     onUpdateVocab: (List<VocabWord>, Map<String, Int>) -> Unit,
 ) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(12.dp)
     var subTab by remember { mutableIntStateOf(0) }
     var langScope by remember { mutableIntStateOf(0) } // ONLY 0 = EN, 1 = JP
     var activeMode by remember { mutableStateOf<MobilePracticeMode?>(null) }
+
+    LaunchedEffect(activeMode) {
+        onSessionActiveChanged(activeMode != null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onSessionActiveChanged(false) }
+    }
 
     val enCount = vocab.count { it.lang != "ja" }
     val jaCount = vocab.count { it.lang == "ja" }
@@ -100,10 +112,11 @@ fun VocabScreen(
         vocab.filter { if (langScope == 1) it.lang == "ja" else it.lang != "ja" }
     }
 
-    if (activeMode != null) {
+    val curMode = activeMode
+    if (curMode != null) {
         ActiveMobileSession(
             pal = pal,
-            mode = activeMode!!,
+            mode = curMode,
             scoped = scoped,
             allVocab = vocab,
             vocabActivity = vocabActivity,
@@ -114,54 +127,54 @@ fun VocabScreen(
         return
     }
 
+    val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
             .imePadding()
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(Modifier.width(3.dp).height(19.dp).background(pal.accent))
-                Text("Обучение", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            }
-            Row(
-                Modifier
-                    .clip(shape)
-                    .background(pal.surface)
-                    .border(1.dp, pal.border, shape)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                listOf("Тренировка", "Словарь (${vocab.size})").forEachIndexed { i, lbl ->
-                    val act = subTab == i
-                    Box(
-                        Modifier
-                            .clip(shape)
-                            .background(if (act) pal.accent else pal.surface)
-                            .clickable { subTab = i }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            lbl,
-                            color = if (act) pal.accentFg else pal.muted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
+            Box(Modifier.width(3.dp).height(19.dp).background(pal.accent))
+            Text("Обучение", color = pal.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(pal.surface)
+                .border(1.dp, pal.border, shape)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            listOf("Тренировка", "Словарь (${vocab.size})").forEachIndexed { i, lbl ->
+                val act = subTab == i
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (act) pal.accent else pal.surface)
+                        .clickable { subTab = i }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        lbl,
+                        color = if (act) pal.accentFg else pal.muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
                 }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
         if (subTab == 0) {
             if (vocab.isEmpty()) {
@@ -182,7 +195,10 @@ fun VocabScreen(
             }
 
             // ONLY EN / JP language toggle
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 listOf("Английский ($enCount)", "Японский ($jaCount)").forEachIndexed { idx, lbl ->
                     val act = langScope == idx
                     Box(
@@ -203,7 +219,7 @@ fun VocabScreen(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             val now = System.currentTimeMillis()
             val dueCount = scoped.count { it.dueAt <= now }
@@ -211,7 +227,10 @@ fun VocabScreen(
             val todayCnt = vocabActivity[todayDayKey()] ?: 0
             val days = remember { recentDayKeys(14) }
 
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 112.dp + navBottomPad),
+            ) {
                 item {
                     Column(
                         Modifier
@@ -222,20 +241,22 @@ fun VocabScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             StatInline(pal, scoped.size.toString(), "всего", pal.text)
                             StatInline(pal, dueCount.toString(), "к повторению", if (dueCount > 0) pal.warning else pal.text)
                             StatInline(pal, masteredCount.toString(), "выучено", if (masteredCount > 0) pal.success else pal.text)
                         }
 
-                        // 14-day activity strip
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        // 14-day activity strip (responsive width — never overflows on 320-360dp phones)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Сегодня: $todayCnt / 20", color = pal.muted, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 days.forEach { d ->
                                     val c = vocabActivity[d] ?: 0
                                     val col = when {
@@ -246,8 +267,9 @@ fun VocabScreen(
                                     }
                                     Box(
                                         Modifier
-                                            .size(11.dp)
-                                            .clip(RoundedCornerShape(2.dp))
+                                            .weight(1f)
+                                            .height(11.dp)
+                                            .clip(RoundedCornerShape(3.dp))
                                             .background(col)
                                     )
                                 }
@@ -325,11 +347,12 @@ private fun ActiveMobileSession(
     onUpdateVocab: (List<VocabWord>, Map<String, Int>) -> Unit,
     onExit: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(12.dp)
     val focusRequester = remember { FocusRequester() }
     BackHandler { onExit() }
-    val now = System.currentTimeMillis()
-    val queue = remember(scoped, mode) {
+    val now = remember(mode) { System.currentTimeMillis() }
+    // Freeze session queue at session start so recordReview() never re-sorts/skips words or reshuffles MatchPairs mid-game!
+    val queue = remember(mode) {
         val base = scoped.sortedWith(compareBy<VocabWord> { it.dueAt > now }.thenBy { it.dueAt })
         when (mode) {
             MobilePracticeMode.Cloze, MobilePracticeMode.SentenceBuild -> {
@@ -368,11 +391,12 @@ private fun ActiveMobileSession(
         val t = System.currentTimeMillis()
         val ok = quality > 0
         if (ok) correct++
+        val cur = allVocab.find { it.key == word.key } ?: word
         val nextLevel = when (quality) {
-            0 -> (word.level - 1).coerceAtLeast(0)
-            1 -> word.level.coerceAtLeast(1)
-            2 -> (word.level + 1).coerceAtMost(5)
-            else -> (word.level + 2).coerceAtMost(5)
+            0 -> (cur.level - 1).coerceAtLeast(0)
+            1 -> cur.level.coerceAtLeast(1)
+            2 -> (cur.level + 1).coerceAtMost(5)
+            else -> (cur.level + 2).coerceAtMost(5)
         }
         val nextIntervalMs = when (quality) {
             0 -> 10 * 60_000L
@@ -409,6 +433,7 @@ private fun ActiveMobileSession(
             .fillMaxSize()
             .background(pal.bg)
             .statusBarsPadding()
+            .navigationBarsPadding()
             .imePadding()
             .padding(16.dp)
     ) {
@@ -473,7 +498,13 @@ private fun ActiveMobileSession(
                 Text("Нужно минимум 2 слова с переводом", color = pal.muted)
                 return
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     board.forEachIndexed { idx, w ->
                         val done = w.key in matchedKeys
@@ -505,7 +536,8 @@ private fun ActiveMobileSession(
                                 .background(pal.surface)
                                 .border(1.dp, if (done) pal.success else pal.border, shape)
                                 .clickable(enabled = !done && selLeft != null) {
-                                    val leftWord = board[selLeft!!]
+                                    val leftIdx = selLeft ?: return@clickable
+                                    val leftWord = board.getOrNull(leftIdx) ?: return@clickable
                                     if (leftWord.key == w.key) {
                                         matchedKeys = matchedKeys + w.key
                                         recordReview(leftWord, 2, advance = false)
@@ -536,10 +568,12 @@ private fun ActiveMobileSession(
 
         Column(
             Modifier
+                .weight(1f)
                 .fillMaxWidth()
                 .clip(shape)
                 .background(pal.surface)
                 .border(1.dp, pal.border, shape)
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -552,6 +586,9 @@ private fun ActiveMobileSession(
                     if (w.animeTitle.isNotBlank()) "${w.animeTitle}, серия ${w.episode}" else "${pos + 1} / ${queue.size}",
                     color = pal.muted,
                     fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
                 IconButton(onClick = { onSpeak(w.word, w.lang) }) {
                     Icon(Icons.Default.VolumeUp, contentDescription = "Произнести", tint = pal.text)
@@ -588,11 +625,12 @@ private fun ActiveMobileSession(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .clip(shape)
                                         .background(pal.surface2)
                                         .border(1.dp, col, shape)
                                         .clickable { recordReview(w, q) }
+                                        .padding(horizontal = 2.dp, vertical = 6.dp)
                                 ) {
                                     Text(
                                         lbl,
@@ -609,14 +647,15 @@ private fun ActiveMobileSession(
                 }
 
                 MobilePracticeMode.Choice, MobilePracticeMode.Sprint60 -> {
-                    val options = remember(w.key, scoped) {
-                        val others = scoped.filter { it.key != w.key && it.translation.isNotBlank() }
+                    val expected = w.translation.ifBlank { w.word }
+                    val options = remember(w.key, mode) {
+                        val others = scoped.filter { it.key != w.key && it.translation.isNotBlank() && it.translation != expected }
                             .shuffled().take(3).map { it.translation }
-                        (others + w.translation.ifBlank { w.word }).shuffled()
+                        (others + expected).shuffled()
                     }
                     Text(w.word, color = pal.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
                     options.forEach { opt ->
-                        val isCorrect = opt == w.translation
+                        val isCorrect = opt == expected
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -627,7 +666,7 @@ private fun ActiveMobileSession(
                                     if (mode == MobilePracticeMode.Sprint60) {
                                         recordReview(w, if (isCorrect) 2 else 0)
                                     } else {
-                                        feedback = isCorrect to w.translation
+                                        feedback = isCorrect to expected
                                     }
                                 }
                                 .padding(14.dp)
@@ -765,8 +804,9 @@ private fun ActiveMobileSession(
                 MobilePracticeMode.MatchPairs -> {}
             }
 
-            if (feedback != null) {
-                val (ok, corr) = feedback!!
+            val fb = feedback
+            if (fb != null) {
+                val (ok, corr) = fb
                 Text(
                     if (ok) "Верно" else "Правильно: $corr",
                     color = if (ok) pal.success else pal.badRed,
@@ -808,7 +848,8 @@ private fun DictionaryMobileTab(
     onSpeak: (String, String) -> Unit,
     onUpdateVocab: (List<VocabWord>, Map<String, Int>) -> Unit,
 ) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(12.dp)
+    val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var search by remember { mutableStateOf("") }
     var addOpen by remember { mutableStateOf(false) }
     var newWord by remember { mutableStateOf("") }
@@ -895,8 +936,11 @@ private fun DictionaryMobileTab(
             }
         }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(filtered, key = { it.key.ifBlank { it.word } }) { w ->
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 112.dp + navBottomPad),
+        ) {
+            itemsIndexed(filtered, key = { idx, w -> "${idx}_${w.key.ifBlank { w.word }}" }) { _, w ->
                 Row(
                     Modifier
                         .fillMaxWidth()

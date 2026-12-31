@@ -24,7 +24,7 @@ fn parse_ts_ms(raw: &str) -> Option<i64> {
     };
     let sec = sec_str.parse::<i64>().ok()?;
     let frac_padded = format!("{:0<3}", frac_str);
-    let ms = frac_padded[..3].parse::<i64>().ok()?;
+    let ms: i64 = frac_padded.chars().take(3).collect::<String>().parse().ok()?;
     Some((h * 3600 + m * 60 + sec) * 1000 + ms)
 }
 

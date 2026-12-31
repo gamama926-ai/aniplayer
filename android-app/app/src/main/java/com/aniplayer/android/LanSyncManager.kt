@@ -24,24 +24,27 @@ object LanSyncManager {
         encodeDefaults = true
     }
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build()
+    private val http = SharedHttp.withReadTimeout(10)
+    private val fileLock = Any()
 
-    fun loadLocalState(context: Context): SyncPayload {
+    fun loadLocalState(context: Context): SyncPayload = synchronized(fileLock) {
         val file = File(context.filesDir, "aniplayer_sync_state.json")
-        if (!file.exists()) return SyncPayload()
-        return runCatching {
+        if (!file.exists()) return@synchronized SyncPayload()
+        runCatching {
             json.decodeFromString<SyncPayload>(file.readText())
         }.getOrDefault(SyncPayload())
     }
 
-    fun saveLocalState(context: Context, state: SyncPayload) {
+    fun saveLocalState(context: Context, state: SyncPayload) = synchronized(fileLock) {
         val file = File(context.filesDir, "aniplayer_sync_state.json")
+        val tmp = File(context.filesDir, "aniplayer_sync_state.${System.nanoTime()}.tmp")
         runCatching {
-            file.writeText(json.encodeToString(state))
-        }
+            tmp.writeText(json.encodeToString(state))
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure { tmp.delete() }
     }
 
     /**
@@ -64,19 +67,22 @@ object LanSyncManager {
                 sock.send(packet)
 
                 val buf = ByteArray(2048)
-                while (true) {
+                val deadline = System.currentTimeMillis() + 1500L
+                while (System.currentTimeMillis() < deadline) {
                     val reply = DatagramPacket(buf, buf.size)
                     try {
                         sock.receive(reply)
-                        val txt = String(reply.data, 0, reply.length, Charsets.UTF_8)
-                        val info = json.decodeFromString<PeerInfo>(txt)
-                        val ip = reply.address.hostAddress ?: info.ip
-                        val withIp = info.copy(ip = ip)
-                        if (found.none { it.deviceId == withIp.deviceId }) {
-                            found.add(withIp)
-                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        break
                     } catch (_: Exception) {
                         break
+                    }
+                    val txt = String(reply.data, 0, reply.length, Charsets.UTF_8)
+                    val info = runCatching { json.decodeFromString<PeerInfo>(txt) }.getOrNull() ?: continue
+                    val ip = reply.address.hostAddress ?: info.ip
+                    val withIp = info.copy(ip = ip)
+                    if (found.none { it.deviceId == withIp.deviceId }) {
+                        found.add(withIp)
                     }
                 }
             }
@@ -103,6 +109,11 @@ object LanSyncManager {
                 }
                 val respText = resp.body?.string() ?: error("Empty response")
                 val merged = json.decodeFromString<SyncPayload>(respText)
+                val localHadData = local.vocab.isNotEmpty() || local.history.isNotEmpty() || local.bookmarks.isNotEmpty()
+                val mergedEmpty = merged.vocab.isEmpty() && merged.history.isEmpty() && merged.bookmarks.isEmpty()
+                if (localHadData && mergedEmpty) {
+                    error("Некорректный пустой ответ синхронизации")
+                }
                 saveLocalState(context, merged)
                 merged
             }

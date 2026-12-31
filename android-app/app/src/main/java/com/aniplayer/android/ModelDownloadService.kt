@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class ModelDownloadService : Service() {
@@ -34,10 +35,12 @@ class ModelDownloadService : Service() {
         }
 
         fun cancel(context: Context) {
-            val intent = Intent(context, ModelDownloadService::class.java).apply {
-                action = ACTION_CANCEL
+            runCatching {
+                val intent = Intent(context, ModelDownloadService::class.java).apply {
+                    action = ACTION_CANCEL
+                }
+                context.startService(intent)
             }
-            context.startService(intent)
         }
     }
 
@@ -79,11 +82,18 @@ class ModelDownloadService : Service() {
             return START_NOT_STICKY
         }
 
-        val modelId = intent?.getStringExtra(EXTRA_MODEL_ID) ?: run {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val spec = WhisperModelManager.MODELS.find { it.id == modelId } ?: run {
+        val modelId = intent?.getStringExtra(EXTRA_MODEL_ID)
+        val spec = modelId?.let { id -> WhisperModelManager.MODELS.find { it.id == id } }
+        if (spec == null) {
+            val emptyNotif = buildNotification("AniPlayer", "Завершение загрузки...", 0)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, emptyNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIF_ID, emptyNotif)
+                }
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -97,27 +107,36 @@ class ModelDownloadService : Service() {
 
         val nm = getSystemService(NotificationManager::class.java)
         activeJob?.cancel()
-        activeJob = scope.launch {
+        lateinit var currentJob: Job
+        currentJob = scope.launch {
             var lastNotifPct = -1
-            WhisperModelManager.runResumableDownload(applicationContext, spec) { pct ->
-                val pInt = (pct * 100f).toInt().coerceIn(0, 100)
-                if (pInt != lastNotifPct && (pInt - lastNotifPct >= 2 || pInt == 100)) {
-                    lastNotifPct = pInt
-                    nm?.notify(
-                        NOTIF_ID,
-                        buildNotification("AniPlayer · Whisper ${spec.name}", "Загружено $pInt%", pInt),
-                    )
+            try {
+                WhisperModelManager.runResumableDownload(applicationContext, spec) { pct ->
+                    val pInt = (pct * 100f).toInt().coerceIn(0, 100)
+                    if (pInt != lastNotifPct && (pInt - lastNotifPct >= 2 || pInt == 100)) {
+                        lastNotifPct = pInt
+                        nm?.notify(
+                            NOTIF_ID,
+                            buildNotification("AniPlayer · Whisper ${spec.name}", "Загружено $pInt%", pInt),
+                        )
+                    }
+                }
+            } finally {
+                if (activeJob == currentJob) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
                 }
             }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
+        activeJob = currentJob
 
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         activeJob?.cancel()
+        WhisperModelManager.markCancelled()
+        scope.cancel()
         super.onDestroy()
     }
 }

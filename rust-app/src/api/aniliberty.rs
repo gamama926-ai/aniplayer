@@ -59,8 +59,8 @@ struct RawTimeRange {
 
 #[derive(Deserialize)]
 struct RawEpisode {
-    ordinal: Option<u32>,
-    sort_order: Option<u32>,
+    ordinal: Option<f64>,
+    sort_order: Option<f64>,
     name: Option<String>,
     preview: Option<RawPoster>,
     opening: Option<RawTimeRange>,
@@ -265,8 +265,10 @@ pub async fn get_release(id: u64) -> Result<AniLibertyFull, String> {
                     .or(p.preview.as_deref())
                     .or(p.src.as_deref())
             });
+            let ord_raw = e.ordinal.or(e.sort_order).unwrap_or(1.0);
+            let ord = ord_raw.round().max(1.0) as u32;
             RuEpisode {
-                ordinal: e.ordinal.or(e.sort_order).unwrap_or(1),
+                ordinal: ord,
                 name: e.name,
                 preview: abs_asset(preview_path),
                 opening: map_time_range(e.opening),

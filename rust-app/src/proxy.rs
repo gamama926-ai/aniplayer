@@ -310,34 +310,29 @@ fn handle_request(req: tiny_http::Request, port: u16, client: &Client) {
         return;
     }
 
-    let looks_m3u8 = final_url.path().to_lowercase().ends_with(".m3u8")
-        || content_type.to_lowercase().contains("mpegurl");
-
-    if looks_m3u8 {
-        let Ok(text) = upstream.text() else {
-            let _ = req.respond(Response::from_string("Read error").with_status_code(502));
-            return;
-        };
-        if text.trim_start().starts_with("#EXTM3U") {
-            let rewritten = rewrite_playlist(&text, &final_url, port, referer, wanted_audio, wanted_quality);
-            let bytes = rewritten.into_bytes();
-            let len = bytes.len();
-            let ct = Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8").unwrap();
-            let resp = Response::new(StatusCode(200), vec![ct], Cursor::new(bytes), Some(len), None);
-            let _ = req.respond(resp);
-            return;
-        }
-        let bytes = text.into_bytes();
-        let len = bytes.len();
-        let ct = Header::from_bytes("Content-Type", content_type.as_str()).unwrap();
-        let _ = req.respond(Response::new(StatusCode(status), vec![ct], Cursor::new(bytes), Some(len), None));
-        return;
-    }
-
     let Ok(bytes) = upstream.bytes() else {
         let _ = req.respond(Response::from_string("Segment read error").with_status_code(502));
         return;
     };
+
+    let looks_m3u8 = final_url.path().to_lowercase().ends_with(".m3u8")
+        || content_type.to_lowercase().contains("mpegurl")
+        || (bytes.len() <= 512 * 1024 && bytes.trim_ascii_start().starts_with(b"#EXTM3U"));
+
+    if looks_m3u8 {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if text.trim_start().starts_with("#EXTM3U") {
+                let rewritten = rewrite_playlist(text, &final_url, port, referer, wanted_audio, wanted_quality);
+                let out_bytes = rewritten.into_bytes();
+                let len = out_bytes.len();
+                let ct = Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8").unwrap();
+                let resp = Response::new(StatusCode(200), vec![ct], Cursor::new(out_bytes), Some(len), None);
+                let _ = req.respond(resp);
+                return;
+            }
+        }
+    }
+
     let len = bytes.len();
     let ct = Header::from_bytes("Content-Type", content_type.as_str())
         .unwrap_or_else(|_| Header::from_bytes("Content-Type", "application/octet-stream").unwrap());

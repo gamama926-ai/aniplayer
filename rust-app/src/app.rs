@@ -1501,28 +1501,44 @@ impl AniPlayerApp {
         let anilist_id = anime.meta.anilist_id;
         let want_dub = self.mode == AudioMode::EngDub;
         let ep_num = self.current_ep.max(1);
+        let title_en = anime
+            .meta
+            .title_en
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| anime.meta.title_romaji.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| anime.meta.display_title.clone());
+        let title_ru = anime
+            .meta
+            .title_ru
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| anime.meta.display_title.clone());
+        let year = anime.meta.year;
 
         let Some(slug) = anime.anizone_slug.clone() else {
-            if let (Some(al_id), Some(proxy_url)) = (anilist_id, crate::api::eng_proxy::configured_proxy_url()) {
-                let tx = self.tx.clone();
-                let ctx_c = ctx.clone();
-                let mode = self.mode;
-                self.notice = Some("AniZone не найден — поиск через ENG-прокси...".to_string());
-                self.rt.spawn(async move {
-                    let stream = crate::api::eng_proxy::get_stream(&proxy_url, al_id, ep_num, want_dub).await;
-                    let _ = tx.send(AppEvent::EngStreamLoaded {
-                        gen,
-                        stream,
-                        mode,
-                        resume_sec,
-                    });
-                    ctx_c.request_repaint();
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            let mode = self.mode;
+            self.notice = Some("Поиск ENG/Оригинал потока (KAA / прокси)...".to_string());
+            self.rt.spawn(async move {
+                let stream = crate::api::eng_proxy::resolve_eng_stream(
+                    anilist_id,
+                    &title_en,
+                    &title_ru,
+                    year,
+                    ep_num,
+                    want_dub,
+                )
+                .await;
+                let _ = tx.send(AppEvent::EngStreamLoaded {
+                    gen,
+                    stream,
+                    mode,
+                    resume_sec,
                 });
-                return;
-            }
-            self.player.stop();
-            self.notice =
-                Some("Английский источник AniZone не найден для этого аниме.".to_string());
+                ctx_c.request_repaint();
+            });
             return;
         };
         let ep = anime
@@ -1562,10 +1578,17 @@ impl AniPlayerApp {
         self.rt.spawn(async move {
             let mut stream = anizone::get_stream(&slug, &ep_slug).await;
             if stream.is_err() {
-                if let (Some(al_id), Some(proxy_url)) = (anilist_id, crate::api::eng_proxy::configured_proxy_url()) {
-                    if let Ok(fallback) = crate::api::eng_proxy::get_stream(&proxy_url, al_id, ep_for_proxy, want_dub).await {
-                        stream = Ok(fallback);
-                    }
+                if let Ok(fallback) = crate::api::eng_proxy::resolve_eng_stream(
+                    anilist_id,
+                    &title_en,
+                    &title_ru,
+                    year,
+                    ep_for_proxy,
+                    want_dub,
+                )
+                .await
+                {
+                    stream = Ok(fallback);
                 }
             }
             let _ = tx.send(AppEvent::EngStreamLoaded {
@@ -5582,13 +5605,13 @@ impl AniPlayerApp {
             }
             let tip_size = Vec2::new(inner_w + pad.x * 2.0_f32, inner_h + pad.y * 2.0_f32);
             let screen = ctx.screen_rect();
-            let tip_x = wrect
-                .center()
-                .x
-                .clamp(
-                    screen.left() + tip_size.x * 0.5_f32 + 8.0_f32,
-                    screen.right() - tip_size.x * 0.5_f32 - 8.0_f32,
-                );
+            let min_x = screen.left() + tip_size.x * 0.5_f32 + 8.0_f32;
+            let max_x = screen.right() - tip_size.x * 0.5_f32 - 8.0_f32;
+            let tip_x = if min_x <= max_x {
+                wrect.center().x.clamp(min_x, max_x)
+            } else {
+                screen.center().x
+            };
             let tip_bottom = (wrect.top() - 8.0_f32).max(screen.top() + tip_size.y + 8.0_f32);
             let tip_rect = Rect::from_min_size(
                 Pos2::new(tip_x - tip_size.x * 0.5_f32, tip_bottom - tip_size.y),

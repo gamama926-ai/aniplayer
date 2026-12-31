@@ -130,6 +130,8 @@ data class Palette(
     }
 }
 
+const val DEFAULT_ENG_PROXY_URL = "https://anivexa-api-s4dt.onrender.com"
+
 data class MobileSettings(
     val theme: AppTheme = AppTheme.Wallfor,
     val defaultMode: String = "ru_dub", // ru_dub, eng_dub, eng_sub
@@ -142,7 +144,7 @@ data class MobileSettings(
     val subOffsetMs: Long = 0L,
     val anilistToken: String = "",
     val shikimoriToken: String = "",
-    val engProxyUrl: String = "",
+    val engProxyUrl: String = DEFAULT_ENG_PROXY_URL,
 )
 
 object SettingsStore {
@@ -162,7 +164,11 @@ object SettingsStore {
             subOffsetMs = p.getLong("sub_offset_ms", 0L),
             anilistToken = p.getString("anilist_token", "") ?: "",
             shikimoriToken = p.getString("shikimori_token", "") ?: "",
-            engProxyUrl = p.getString("eng_proxy_url", "") ?: "",
+            engProxyUrl = if (p.contains("eng_proxy_url")) {
+                p.getString("eng_proxy_url", "") ?: ""
+            } else {
+                DEFAULT_ENG_PROXY_URL
+            },
         )
     }
 

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -71,6 +72,7 @@ private data class WatchLaunch(
     val offlineFilePath: String? = null,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     val context = LocalContext.current
@@ -93,6 +95,9 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
     var loadingHome by remember { mutableStateOf(true) }
     var watchLaunch by remember { mutableStateOf<WatchLaunch?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
+    var vocabSessionActive by remember { mutableStateOf(false) }
+    var openJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val imeVisible = WindowInsets.isImeVisible
 
     fun updateSettings(next: MobileSettings) {
         settings = next
@@ -113,7 +118,8 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
         posSec: Double = 0.0,
         mode: String = settings.defaultMode,
     ) {
-        scope.launch {
+        openJob?.cancel()
+        openJob = scope.launch {
             val (playable, forcedMode) = AnimeApi.resolvePlayableRelease(rel)
             val hist = state.history.find {
                 (playable.id > 0L && it.anilibertyId == playable.id) ||
@@ -144,29 +150,52 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
         lightColorScheme(
             background = pal.bg,
             surface = pal.surface,
+            surfaceVariant = pal.surface2,
+            surfaceContainerHighest = pal.surface3,
             primary = pal.accent,
             onPrimary = pal.accentFg,
+            secondary = pal.accent,
+            secondaryContainer = pal.surface3,
+            onSecondaryContainer = pal.text,
             onBackground = pal.text,
             onSurface = pal.text,
+            onSurfaceVariant = pal.muted,
+            outline = pal.borderStrong,
+            outlineVariant = pal.border,
+            error = pal.badRed,
         )
     } else {
         darkColorScheme(
             background = pal.bg,
             surface = pal.surface,
+            surfaceVariant = pal.surface2,
+            surfaceContainerHighest = pal.surface3,
             primary = pal.accent,
             onPrimary = pal.accentFg,
+            secondary = pal.accent,
+            secondaryContainer = pal.surface3,
+            onSecondaryContainer = pal.text,
             onBackground = pal.text,
             onSurface = pal.text,
+            onSurfaceVariant = pal.muted,
+            outline = pal.borderStrong,
+            outlineVariant = pal.border,
+            error = pal.badRed,
         )
     }
 
     MaterialTheme(colorScheme = colorScheme) {
         val launch = watchLaunch
         if (launch != null) {
-            val animeKey = if (launch.release.id > 0L) {
-                "anilib:${launch.release.id}"
-            } else {
-                "ext:${launch.release.titleEn.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+            val animeKey = when {
+                launch.release.id > 0L -> "anilib:${launch.release.id}"
+                !launch.release.anizoneSlug.isNullOrBlank() -> "anizone:${launch.release.anizoneSlug}"
+                else -> {
+                    val base = launch.release.titleEn.ifBlank { launch.release.titleRu }
+                    val slug = base.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                    val y = launch.release.year?.let { "_$it" }.orEmpty()
+                    if (slug.isNotEmpty()) "ext:$slug$y" else "ext:${base.hashCode()}$y"
+                }
             }
             val validLibId = launch.release.id.takeIf { it > 0L }
             val curBm = state.bookmarks.find {
@@ -194,6 +223,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                             BookmarkItem(
                                 key = animeKey,
                                 anilibertyId = validLibId,
+                                anizoneSlug = launch.release.anizoneSlug,
                                 titleRu = launch.release.titleRu,
                                 titleEn = launch.release.titleEn,
                                 title = launch.release.titleRu,
@@ -213,6 +243,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                     val item = HistoryItem(
                         key = animeKey,
                         anilibertyId = validLibId,
+                        anizoneSlug = launch.release.anizoneSlug,
                         titleRu = launch.release.titleRu,
                         titleEn = launch.release.titleEn,
                         title = launch.release.titleRu,
@@ -277,6 +308,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                 BackHandler { searchOpen = false }
                 SearchOverlay(
                     pal = pal,
+                    engProxyUrl = settings.engProxyUrl,
                     onClose = { searchOpen = false },
                     onOpen = { rel ->
                         searchOpen = false
@@ -344,6 +376,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         vocab = state.vocab,
                         vocabActivity = state.vocabActivity,
                         onSpeak = onSpeak,
+                        onSessionActiveChanged = { vocabSessionActive = it },
                         onUpdateVocab = { next, nextAct ->
                             state = state.copy(vocab = next, vocabActivity = nextAct)
                             LanSyncManager.saveLocalState(context, state)
@@ -361,7 +394,8 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                     )
                 }
 
-                // Floating SoundCloud-style bottom dock: Continue Mini-Bar + Frosted Glass Nav Capsule
+                // Floating SoundCloud-style bottom dock (hidden while typing or during active vocab session)
+                if (!imeVisible && !vocabSessionActive) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -395,6 +429,7 @@ fun AniPlayerAndroidApp(onSpeak: (String, String) -> Unit) {
                         onSelectTab = { tab = it; searchOpen = false },
                     )
                 }
+                }
             }
         }
     }
@@ -416,6 +451,7 @@ private fun SectionHeader(pal: Palette, title: String, subtitle: String? = null)
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -430,10 +466,12 @@ private fun SectionHeader(pal: Palette, title: String, subtitle: String? = null)
                 color = pal.text,
                 fontSize = 16.5.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (!subtitle.isNullOrBlank()) {
-            Text(subtitle, color = pal.mutedDim, fontSize = 12.sp)
+            Text(subtitle, color = pal.mutedDim, fontSize = 12.sp, maxLines = 1)
         }
     }
 }
@@ -460,9 +498,18 @@ private fun HomeMobileScreen(
     val hero = heroList.getOrNull(heroIdx) ?: releases.firstOrNull()
     val greeting = remember { timeOfDayGreeting() }
 
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val gridCols = when {
+        config.screenWidthDp >= 840 -> 4
+        config.screenWidthDp >= 520 -> 3
+        else -> 2
+    }
+    val heroHeightDp = (config.screenHeightDp * 0.44f).coerceIn(220f, 356f).dp
+    val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 160.dp),
+        contentPadding = PaddingValues(bottom = 160.dp + navBottomPad),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         // SoundCloud-Android style greeting header + frosted glass search button
@@ -503,8 +550,8 @@ private fun HomeMobileScreen(
                 }
                 Box(
                     Modifier
-                        .glassSurface(pal, shape = RoundedCornerShape(14.dp), alpha = 0.72f)
                         .pressScale(onClick = onSearchClick)
+                        .glassSurface(pal, shape = RoundedCornerShape(14.dp), alpha = 0.72f)
                         .padding(horizontal = 14.dp, vertical = 9.dp)
                 ) {
                     Row(
@@ -530,9 +577,9 @@ private fun HomeMobileScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp)
-                        .height(356.dp)
-                        .glassSurface(pal, shape = heroShape, alpha = 0.8f, accentGlow = true)
+                        .height(heroHeightDp)
                         .pressScale { onOpenRelease(hero) }
+                        .glassSurface(pal, shape = heroShape, alpha = 0.8f, accentGlow = true)
                 ) {
                     AsyncImage(
                         model = hero.posterUrl,
@@ -646,17 +693,26 @@ private fun HomeMobileScreen(
                                 }
                             }
                             if (heroList.size > 1) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     heroList.indices.forEach { i ->
                                         val act = i == heroIdx
                                         Box(
-                                            Modifier
-                                                .width(if (act) 22.dp else 7.dp)
-                                                .height(6.dp)
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .background(if (act) pal.accent else Color.White.copy(alpha = 0.35f))
+                                            modifier = Modifier
                                                 .clickable { heroIdx = i }
-                                        )
+                                                .padding(horizontal = 4.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .width(if (act) 22.dp else 7.dp)
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(if (act) pal.accent else Color.White.copy(alpha = 0.35f))
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -677,8 +733,8 @@ private fun HomeMobileScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp)
-                        .glassSurface(pal, shape = RoundedCornerShape(18.dp), alpha = 0.76f)
                         .pressScale(onClick = onOpenVocab)
+                        .glassSurface(pal, shape = RoundedCornerShape(18.dp), alpha = 0.76f)
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -720,8 +776,8 @@ private fun HomeMobileScreen(
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(num, color = col, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                                Text(lbl, color = pal.muted, fontSize = 11.sp, maxLines = 1)
+                                Text(num, color = col, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                Text(lbl, color = pal.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -738,7 +794,7 @@ private fun HomeMobileScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(history.take(12), key = { it.key }) { h ->
+                        items(history.distinctBy { it.key }.take(12), key = { it.key }) { h ->
                             val frac = if (h.duration > 10.0) (h.time / h.duration).toFloat().coerceIn(0f, 1f) else 0f
                             val remTxt = formatRemainingMin(h.time, h.duration)
                             Column(
@@ -862,12 +918,12 @@ private fun HomeMobileScreen(
                 }
             }
         } else {
-            items(releases.drop(1).chunked(2)) { pair ->
+            items(releases.drop(1).chunked(gridCols)) { rowItems ->
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    pair.forEach { rel ->
+                    rowItems.forEach { rel ->
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -913,11 +969,11 @@ private fun HomeMobileScreen(
                             )
                             val cardMeta = listOfNotNull(rel.year?.toString(), rel.type).joinToString(" • ")
                             if (cardMeta.isNotEmpty()) {
-                                Text(cardMeta, color = pal.mutedDim, fontSize = 11.sp)
+                                Text(cardMeta, color = pal.mutedDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    if (pair.size == 1) {
+                    repeat((gridCols - rowItems.size).coerceAtLeast(0)) {
                         Spacer(Modifier.weight(1f))
                     }
                 }
@@ -943,11 +999,19 @@ private fun LibraryMobileScreen(
         if (filter == null) bookmarks else bookmarks.filter { it.status == filter }
     }
 
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val gridCols = when {
+        config.screenWidthDp >= 840 -> 4
+        config.screenWidthDp >= 520 -> 3
+        else -> 2
+    }
+    val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     Column(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 140.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1005,8 +1069,11 @@ private fun LibraryMobileScreen(
                 }
                 return
             }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(downloads, key = { it.id }) { d ->
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 160.dp + navBottomPad),
+            ) {
+                items(downloads.distinctBy { it.id }, key = { it.id }) { d ->
                     val mb = d.sizeBytes / (1024.0 * 1024.0)
                     Row(
                         Modifier
@@ -1052,13 +1119,16 @@ private fun LibraryMobileScreen(
             return
         }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            items(filtered.chunked(2)) { pair ->
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(bottom = 160.dp + navBottomPad),
+        ) {
+            items(filtered.chunked(gridCols)) { rowItems ->
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    pair.forEach { b ->
+                    rowItems.forEach { b ->
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -1083,10 +1153,10 @@ private fun LibraryMobileScreen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(bookmarkLabel(b.status), color = pal.muted, fontSize = 11.5.sp)
+                            Text(bookmarkLabel(b.status), color = pal.muted, fontSize = 11.5.sp, maxLines = 1)
                         }
                     }
-                    if (pair.size == 1) {
+                    repeat((gridCols - rowItems.size).coerceAtLeast(0)) {
                         Spacer(Modifier.weight(1f))
                     }
                 }
@@ -1098,11 +1168,12 @@ private fun LibraryMobileScreen(
 @Composable
 private fun SearchOverlay(
     pal: Palette,
+    engProxyUrl: String,
     onClose: () -> Unit,
     onOpen: (AnimeRelease) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(12.dp)
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<AnimeRelease>>(emptyList()) }
 
@@ -1111,6 +1182,7 @@ private fun SearchOverlay(
             .fillMaxSize()
             .background(pal.bg)
             .statusBarsPadding()
+            .navigationBarsPadding()
             .imePadding()
             .padding(16.dp)
     ) {
@@ -1121,7 +1193,7 @@ private fun SearchOverlay(
                 return@LaunchedEffect
             }
             kotlinx.coroutines.delay(300)
-            results = AnimeApi.search(q)
+            results = AnimeApi.search(q, engProxyUrl)
         }
         Row(
             Modifier.fillMaxWidth(),
@@ -1141,7 +1213,7 @@ private fun SearchOverlay(
         }
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(results, key = { "${it.source}_${it.id}_${it.titleEn}" }) { item ->
+            itemsIndexed(results, key = { idx, it -> "${idx}_${it.source}_${it.id}" }) { _, item ->
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -1158,20 +1230,36 @@ private fun SearchOverlay(
                         modifier = Modifier.size(54.dp, 80.dp).clip(shape).background(pal.surface2),
                     )
                     Spacer(Modifier.width(12.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(item.titleRu, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            item.titleRu,
+                            color = pal.text,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         if (item.titleEn != item.titleRu) {
-                            Text(item.titleEn, color = pal.muted, fontSize = 12.sp)
+                            Text(
+                                item.titleEn,
+                                color = pal.muted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         val srcLabel = when (item.source) {
                             "aniliberty" -> "AniLibria"
+                            "kaa" -> "KAA"
+                            "hianime" -> "HiAnime"
+                            "proxy" -> "ENG Прокси"
                             "anizone" -> "AniZone"
                             "shikimori" -> "Shikimori"
                             "anilist" -> "AniList"
                             else -> item.source
                         }
                         val meta = listOfNotNull(item.year?.toString(), srcLabel).joinToString(" • ")
-                        Text(meta, color = pal.mutedDim, fontSize = 11.sp)
+                        Text(meta, color = pal.mutedDim, fontSize = 11.sp, maxLines = 1)
                     }
                 }
             }

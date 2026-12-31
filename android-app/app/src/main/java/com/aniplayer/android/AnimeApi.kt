@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -38,24 +39,26 @@ object AnimeApi {
 
     private fun parseRelease(obj: JsonObject, baseUrl: String): AnimeRelease {
         val id = obj["id"]?.jsonPrimitive?.longOrNull ?: 0L
-        val nameObj = obj["name"]?.jsonObject
+        val nameObj = obj["name"] as? JsonObject
         val titleRu = nameObj?.get("main")?.jsonPrimitive?.contentOrNull ?: "Без названия"
         val titleEn = nameObj?.get("english")?.jsonPrimitive?.contentOrNull ?: titleRu
-        val posterPath = obj["poster"]?.jsonObject?.get("src")?.jsonPrimitive?.contentOrNull
+        val posterPath = (obj["poster"] as? JsonObject)?.get("src")?.jsonPrimitive?.contentOrNull
         val posterUrl = posterPath?.let { if (it.startsWith("http")) it else "$baseUrl$it" }
         val year = obj["year"]?.jsonPrimitive?.intOrNull
-        val type = obj["type"]?.jsonObject?.get("description")?.jsonPrimitive?.contentOrNull
+        val type = (obj["type"] as? JsonObject)?.get("description")?.jsonPrimitive?.contentOrNull
         val desc = obj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val genres = obj["genres"]?.jsonArray?.mapNotNull {
-            it.jsonObject["name"]?.jsonPrimitive?.contentOrNull
+        val genres = (obj["genres"] as? JsonArray)?.mapNotNull {
+            (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull
         } ?: emptyList()
         val epTotal = obj["episodes_total"]?.jsonPrimitive?.intOrNull
 
-        val eps = obj["episodes"]?.jsonArray?.mapNotNull { el ->
-            val e = el.jsonObject
-            val num = e["ordinal"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-            val op = e["opening"]?.jsonObject
-            val ed = e["ending"]?.jsonObject
+        val eps = (obj["episodes"] as? JsonArray)?.mapNotNull { el ->
+            val e = el as? JsonObject ?: return@mapNotNull null
+            val num = e["ordinal"]?.jsonPrimitive?.intOrNull
+                ?: e["ordinal"]?.jsonPrimitive?.doubleOrNull?.takeIf { it % 1.0 == 0.0 }?.toInt()
+                ?: return@mapNotNull null
+            val op = e["opening"] as? JsonObject
+            val ed = e["ending"] as? JsonObject
             EpisodeStream(
                 number = num,
                 name = e["name"]?.jsonPrimitive?.contentOrNull,
@@ -195,48 +198,151 @@ object AnimeApi {
     private fun normKey(s: String): String =
         s.lowercase().replace(Regex("[^a-zа-яё0-9]+"), "")
 
+    private fun normWords(s: String): Set<String> =
+        s.lowercase()
+            .replace(Regex("[^a-zа-яё0-9]+"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    private fun jaccardSimilarity(a: String, b: String): Double {
+        val wa = normWords(a)
+        val wb = normWords(b)
+        if (wa.isEmpty() || wb.isEmpty()) return 0.0
+        val inter = wa.intersect(wb).size.toDouble()
+        val union = wa.union(wb).size.toDouble()
+        return if (union > 0.0) inter / union else 0.0
+    }
+
+    /**
+     * Extracts explicit season number from RU/EN titles (defaults to 1 if no sequel marker).
+     * Handles: "2 сезон", "сезон 2", "Season 2", "2nd Season", "S2", "Part 2", "II / III / IV", trailing digit " 2".
+     */
+    fun extractSeasonNumber(vararg titles: String): Int {
+        for (raw in titles) {
+            val s = raw.trim()
+            if (s.isEmpty()) continue
+            val lower = s.lowercase()
+            Regex("""(?:^|[\s(\[-])(\d{1,2})(?:\s*-?\s*(?:й|ой|ый))?\s*(?:сезон|nd\s*season|rd\s*season|th\s*season|st\s*season)""")
+                .find(lower)?.groupValues?.get(1)?.toIntOrNull()?.let { if (it in 1..20) return it }
+            Regex("""(?:сезон|season|part|часть)\s*(\d{1,2})\b""")
+                .find(lower)?.groupValues?.get(1)?.toIntOrNull()?.let { if (it in 1..20) return it }
+            Regex("""\bs(\d{1,2})\b""")
+                .find(lower)?.groupValues?.get(1)?.toIntOrNull()?.let { if (it in 2..20) return it }
+            // Roman numerals as standalone sequel tokens (e.g. "Spice and Wolf II", "Overlord III")
+            val roman = Regex("""(?:^|[\s:(\[-])(VI|IV|V|III|II)(?:$|[\s)\]:!?.,-])""")
+                .find(s)?.groupValues?.get(1)
+            when (roman) {
+                "II" -> return 2
+                "III" -> return 3
+                "IV" -> return 4
+                "V" -> return 5
+                "VI" -> return 6
+            }
+            // Trailing Arabic season number (2..9) at end of title, e.g. "OreGairu 2"
+            Regex("""[\s:-]([2-9])\s*$""")
+                .find(s)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        }
+        return 1
+    }
+
+    private fun formatBucket(type: String?, titleRu: String, titleEn: String): String {
+        val t = type?.lowercase().orEmpty()
+        val combined = "${titleRu.lowercase()} ${titleEn.lowercase()}"
+        return when {
+            t.contains("ova") || t.contains("ona") || t.contains("special") ||
+                Regex("""\b(ova|special|спешл)\b""").containsMatchIn(combined) -> "ova"
+            t.contains("movie") || t.contains("фильм") ||
+                Regex("""\b(movie|фильм)\b""").containsMatchIn(combined) -> "movie"
+            else -> "tv"
+        }
+    }
+
+    fun isStrictReleaseMatch(rel: AnimeRelease, cand: AnimeRelease): Boolean {
+        // 1. Year check (±1 year tolerance)
+        if (rel.year != null && cand.year != null && abs(rel.year - cand.year) > 1) {
+            return false
+        }
+        // 2. Season number check (e.g. Season 1 must NEVER match Season 2 / II)
+        val relSeason = extractSeasonNumber(rel.titleRu, rel.titleEn)
+        val candSeason = extractSeasonNumber(cand.titleRu, cand.titleEn)
+        if (relSeason != candSeason) {
+            return false
+        }
+        // 3. Format check (TV vs OVA/Movie)
+        val relFmt = formatBucket(rel.type, rel.titleRu, rel.titleEn)
+        val candFmt = formatBucket(cand.type, cand.titleRu, cand.titleEn)
+        if (relFmt != candFmt) {
+            return false
+        }
+        // 4. Exact normalized match OR high word-level Jaccard similarity (no blind substring matching!)
+        val cEn = normKey(cand.titleEn)
+        val cRu = normKey(cand.titleRu)
+        val rEn = normKey(rel.titleEn)
+        val rRu = normKey(rel.titleRu)
+        if (rEn.isNotEmpty() && cEn == rEn) return true
+        if (rRu.isNotEmpty() && cRu == rRu) return true
+        val simEn = if (rel.titleEn.isNotBlank() && cand.titleEn.isNotBlank()) jaccardSimilarity(rel.titleEn, cand.titleEn) else 0.0
+        val simRu = if (rel.titleRu.isNotBlank() && cand.titleRu.isNotBlank()) jaccardSimilarity(rel.titleRu, cand.titleRu) else 0.0
+        return maxOf(simEn, simRu) >= 0.85
+    }
+
     /**
      * Multi-source parallel search across AniLiberty (with mirrors), AniZone, Shikimori, and AniList.
      * Merges and deduplicates results so titles missing from the primary source are still found and playable.
      */
-    suspend fun search(query: String): List<AnimeRelease> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, engProxyUrl: String = ""): List<AnimeRelease> = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext emptyList()
         coroutineScope {
             val dLib = async { searchAniLiberty(q) }
             val dKaa = async { KaaDirectApi.search(q) }
+            val dProxy = async {
+                if (engProxyUrl.isNotBlank()) EngProxyApi.searchAll(engProxyUrl, q) else emptyList()
+            }
             val dShiki = async { searchShikimori(q) }
             val dAl = async { searchAniList(q) }
 
             val merged = LinkedHashMap<String, AnimeRelease>()
             fun addAll(items: List<AnimeRelease>) {
                 for (item in items) {
+                    val itemSeason = extractSeasonNumber(item.titleRu, item.titleEn)
                     val kEn = normKey(item.titleEn)
                     val kRu = normKey(item.titleRu)
-                    val existingKey = when {
-                        kEn.isNotEmpty() && merged.containsKey(kEn) -> kEn
-                        kRu.isNotEmpty() && merged.containsKey(kRu) -> kRu
-                        else -> null
-                    }
+                    val itemFmt = formatBucket(item.type, item.titleRu, item.titleEn)
+                    val existingKey = merged.entries.firstOrNull { (_, cur) ->
+                        val curSeason = extractSeasonNumber(cur.titleRu, cur.titleEn)
+                        if (curSeason != itemSeason) return@firstOrNull false
+                        if (formatBucket(cur.type, cur.titleRu, cur.titleEn) != itemFmt) return@firstOrNull false
+                        if (cur.year != null && item.year != null && abs(cur.year - item.year) > 1) return@firstOrNull false
+                        val cEn = normKey(cur.titleEn)
+                        val cRu = normKey(cur.titleRu)
+                        (kEn.isNotEmpty() && cEn == kEn) || (kRu.isNotEmpty() && cRu == kRu)
+                    }?.key
                     if (existingKey != null) {
                         val cur = merged[existingKey]!!
+                        val takeShikiRu = item.source == "shikimori" && cur.source in setOf("kaa", "hianime", "proxy", "anilist")
                         merged[existingKey] = cur.copy(
-                            titleRu = if (cur.source == "anilist" && item.source == "shikimori") item.titleRu else cur.titleRu,
+                            titleRu = if (takeShikiRu) item.titleRu else cur.titleRu,
                             posterUrl = cur.posterUrl ?: item.posterUrl,
+                            year = cur.year ?: item.year,
                             description = cur.description.ifBlank { item.description },
                             genres = cur.genres.ifEmpty { item.genres },
                             episodesCount = cur.episodesCount ?: item.episodesCount,
                             anizoneSlug = cur.anizoneSlug ?: item.anizoneSlug,
                         )
                     } else {
-                        val key = kEn.ifEmpty { kRu }.ifEmpty { "${item.source}_${item.id}" }
+                        val yTag = item.year?.toString() ?: "ny"
+                        val key = "${kEn.ifEmpty { kRu }.ifEmpty { "${item.source}_${item.id}" }}_s${itemSeason}_$yTag"
                         merged[key] = item
                     }
                 }
             }
-            // Priority order: AniLiberty (RU+EN) -> KAA (direct ENG/JP streams) -> Shikimori (RU catalog) -> AniList (global)
+            // Priority order: AniLiberty (RU+EN) -> KAA (direct ENG/JP) -> ENG Proxies (HiAnime/AllAnime/Kuhi) -> Shikimori -> AniList
             addAll(dLib.await())
             addAll(dKaa.await())
+            addAll(dProxy.await())
             addAll(dShiki.await())
             addAll(dAl.await())
             merged.values.toList()
@@ -263,27 +369,20 @@ object AnimeApi {
                 return@withContext (full.copy(anizoneSlug = full.anizoneSlug ?: rel.anizoneSlug) to null)
             }
         }
-        // Try finding a matching RU release on AniLiberty by title
+        // Try finding a STRICTLY matching RU release on AniLiberty (same year ±1, same season, same format)
         val libHit = (searchAniLiberty(rel.titleRu) + if (rel.titleEn != rel.titleRu) searchAniLiberty(rel.titleEn) else emptyList())
-            .firstOrNull { cand ->
-                val cEn = normKey(cand.titleEn)
-                val cRu = normKey(cand.titleRu)
-                val rEn = normKey(rel.titleEn)
-                val rRu = normKey(rel.titleRu)
-                (rEn.isNotEmpty() && (cEn == rEn || cEn.contains(rEn) || rEn.contains(cEn))) ||
-                    (rRu.isNotEmpty() && (cRu == rRu || cRu.contains(rRu) || rRu.contains(cRu)))
-            }
+            .firstOrNull { cand -> isStrictReleaseMatch(rel, cand) }
         if (libHit != null && libHit.id > 0L) {
             val full = fetchReleaseDetails(libHit.id)
-            if (full != null) {
+            if (full != null && isStrictReleaseMatch(rel, full)) {
                 return@withContext (full.copy(anizoneSlug = rel.anizoneSlug ?: full.anizoneSlug) to null)
             }
         }
-        // Fallback: playable directly via AniZone (ENG Dub / Original)
+        // No exact match on AniLibria: preserve original Shikimori/AniList/KAA metadata & year,
+        // and play directly via KAA / ENG Proxy using the original title + year!
         val count = (rel.episodesCount ?: 12).coerceIn(1, 200)
         val virtualEps = (1..count).map { n -> EpisodeStream(n, null, null, null, null) }
-        val slug = rel.anizoneSlug ?: AniZoneApi.findSlug(rel.titleEn, rel.titleRu)
-        rel.copy(episodes = rel.episodes.ifEmpty { virtualEps }, anizoneSlug = slug) to "eng_sub"
+        rel.copy(episodes = rel.episodes.ifEmpty { virtualEps }) to "eng_dub"
     }
 
     suspend fun fetchSubtitles(url: String): List<SubtitleCue> = withContext(Dispatchers.IO) {
@@ -298,7 +397,7 @@ object AnimeApi {
 
     fun parseSrtOrVtt(raw: String): List<SubtitleCue> {
         val out = mutableListOf<SubtitleCue>()
-        val blocks = raw.replace("\r\n", "\n").split("\n\n")
+        val blocks = raw.removePrefix("\uFEFF").split(Regex("""\r?\n[ \t]*\r?\n+"""))
         for (b in blocks) {
             val lines = b.lines().map { it.trim() }.filter { it.isNotEmpty() }
             val timeIdx = lines.indexOfFirst { it.contains("-->") }

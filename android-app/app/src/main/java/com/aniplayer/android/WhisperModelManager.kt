@@ -354,23 +354,25 @@ object WhisperModelManager {
                         val rms = kotlin.math.sqrt(sumSq / gotSamples.toDouble())
                         val offsetMs = (processedSamples * 1000L) / AudioDecoder.TARGET_RATE
                         val pct = ((processedSamples.toFloat() / totalSamples.toFloat()) * 100f).toInt().coerceIn(0, 99)
-                        onStatus("Распознавание (${spec.name}): $pct%")
+                        runCatching { onStatus("Распознавание (${spec.name}): $pct%") }
 
                         // Skip pure-silence chunks (saves encoder passes on quiet credits/pauses)
                         if (rms >= 0.0025) {
-                            val chunkSrt = WhisperNative.transcribeChunk(
-                                ctxPtr = ctxPtr,
-                                samples = pcmFloat,
-                                offsetMs = offsetMs,
-                                startIndex = cueIdx,
-                                lang = lang,
-                                translateToEn = translateToEn,
-                                threads = threads,
-                            )
+                            val chunkSrt = runCatching {
+                                WhisperNative.transcribeChunk(
+                                    ctxPtr = ctxPtr,
+                                    samples = pcmFloat,
+                                    offsetMs = offsetMs,
+                                    startIndex = cueIdx,
+                                    lang = lang,
+                                    translateToEn = translateToEn,
+                                    threads = threads,
+                                )
+                            }.getOrDefault("")
                             if (chunkSrt.isNotBlank()) {
                                 fullSrt.append(chunkSrt)
                                 cueIdx += chunkSrt.split("\n\n").count { it.isNotBlank() }
-                                onPartialSrt?.invoke(fullSrt.toString())
+                                runCatching { onPartialSrt?.invoke(fullSrt.toString()) }
                             }
                         }
                         processedSamples += gotSamples

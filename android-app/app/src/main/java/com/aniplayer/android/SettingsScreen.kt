@@ -34,15 +34,20 @@ fun SettingsScreen(
 
     var section by remember { mutableIntStateOf(0) } // 0 = Оформление, 1 = Плеер, 2 = Whisper, 3 = Синхронизация
 
-    // ENG proxy live health state
+    // ENG proxy live health state (debounced to avoid hammering network on every keystroke)
     var proxyStatus by remember { mutableStateOf<ProxyCheckResult?>(null) }
     var proxyChecking by remember { mutableStateOf(false) }
     LaunchedEffect(settings.engProxyUrl) {
         if (settings.engProxyUrl.isNotBlank()) {
+            kotlinx.coroutines.delay(550)
             proxyChecking = true
-            proxyStatus = EngProxyApi.checkHealth(settings.engProxyUrl)
-            proxyChecking = false
+            try {
+                proxyStatus = EngProxyApi.checkHealth(settings.engProxyUrl)
+            } finally {
+                proxyChecking = false
+            }
         } else {
+            proxyChecking = false
             proxyStatus = null
         }
     }
@@ -56,18 +61,28 @@ fun SettingsScreen(
     var asrLang by remember { mutableStateOf(WhisperModelManager.getAsrLang(context)) }
     var localWhisperMsg by remember { mutableStateOf<String?>(null) }
 
-    // LAN Sync states
+    // LAN Sync & Integrations states (hoisted out of LazyColumn items so scroll never wipes them)
     var peers by remember { mutableStateOf<List<PeerInfo>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
     var manualUrl by remember { mutableStateOf("") }
-    var syncNotice by remember { mutableStateOf<String?>(null) }
+    var syncNotice by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // isError to msg
+    var alStatus by remember { mutableStateOf<String?>(null) }
+    var shStatus by remember { mutableStateOf<String?>(null) }
+
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val themeCols = when {
+        config.screenWidthDp >= 840 -> 4
+        config.screenWidthDp >= 520 -> 3
+        else -> 2
+    }
+    val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Column(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
             .imePadding()
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp)
     ) {
         Row(
             Modifier.fillMaxWidth(),
@@ -127,9 +142,9 @@ fun SettingsScreen(
             0 -> {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+                    contentPadding = PaddingValues(bottom = 116.dp + navBottomPad),
                 ) {
-                    items(AppTheme.entries.chunked(2)) { row ->
+                    items(AppTheme.entries.chunked(themeCols)) { row ->
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -140,13 +155,13 @@ fun SettingsScreen(
                                 Column(
                                     Modifier
                                         .weight(1f)
+                                        .pressScale { onUpdateSettings(settings.copy(theme = t)) }
                                         .glassSurface(
                                             pal = preview,
                                             shape = shape,
                                             alpha = 0.88f,
                                             accentGlow = active,
                                         )
-                                        .pressScale { onUpdateSettings(settings.copy(theme = t)) }
                                         .padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
@@ -180,10 +195,11 @@ fun SettingsScreen(
                                         fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                     )
                                 }
                             }
-                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                            repeat((themeCols - row.size).coerceAtLeast(0)) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -191,7 +207,10 @@ fun SettingsScreen(
 
             // 2. Player & Subtitles settings
             1 -> {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 116.dp + navBottomPad),
+                ) {
                     item {
                         Column(
                             Modifier
@@ -203,7 +222,10 @@ fun SettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text("Озвучка по умолчанию", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 listOf(
                                     "ru_dub" to "RU Дубляж",
                                     "eng_dub" to "ENG Dub",
@@ -229,7 +251,12 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Автопереход к следующей серии", color = pal.text, fontSize = 14.sp)
+                                Text(
+                                    "Автопереход к следующей серии",
+                                    color = pal.text,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
                                 Switch(
                                     checked = settings.autoNext,
                                     onCheckedChange = { onUpdateSettings(settings.copy(autoNext = it)) },
@@ -241,7 +268,12 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Автопропуск OP и ED", color = pal.text, fontSize = 14.sp)
+                                Text(
+                                    "Автопропуск OP и ED",
+                                    color = pal.text,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
                                 Switch(
                                     checked = settings.autoSkipOpEd,
                                     onCheckedChange = { onUpdateSettings(settings.copy(autoSkipOpEd = it)) },
@@ -290,7 +322,13 @@ fun SettingsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("Резервный ENG Dub прокси", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text(
+                                        "Резервный ENG Dub прокси",
+                                        color = pal.text,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
                                     val st = proxyStatus
                                     val badgeColor = when {
                                         proxyChecking -> pal.warning
@@ -321,14 +359,14 @@ fun SettingsScreen(
                                         fontSize = 12.sp,
                                     )
                                 } ?: Text(
-                                    "Если тайтл не найден на AniZone, плеер подключится к Anivexa API (например http://192.168.x.x:4044)",
+                                    "Поддерживаются Anivexa, HiAnime/AniWatch, Kuhi и AllAnime прокси (можно несколько URL через запятую)",
                                     color = pal.muted,
                                     fontSize = 12.sp,
                                 )
                                 OutlinedTextField(
                                     value = settings.engProxyUrl,
                                     onValueChange = { onUpdateSettings(settings.copy(engProxyUrl = it)) },
-                                    placeholder = { Text("http://192.168.1.x:4044") },
+                                    placeholder = { Text("http://192.168.1.x:4044, https://hianime.vercel.app") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -352,23 +390,27 @@ fun SettingsScreen(
                                             scope.launch {
                                                 proxyChecking = true
                                                 val foundPeers = LanSyncManager.discoverPeers()
+                                                val hosts = (foundPeers.map { it.ip } + "10.0.2.2").distinct()
                                                 val candidates = buildList {
-                                                    foundPeers.forEach { add("http://${it.ip}:4044") }
-                                                    add("http://10.0.2.2:4044")
-                                                }
-                                                var hit: Pair<String, ProxyCheckResult>? = null
-                                                for (cand in candidates) {
-                                                    val res = EngProxyApi.checkHealth(cand)
-                                                    if (res.ok) {
-                                                        hit = cand to res
-                                                        break
+                                                    for (h in hosts) {
+                                                        for (port in EngProxyApi.COMMON_PORTS) {
+                                                            add("http://$h:$port")
+                                                        }
                                                     }
                                                 }
-                                                if (hit != null) {
-                                                    onUpdateSettings(settings.copy(engProxyUrl = hit.first))
-                                                    proxyStatus = hit.second
+                                                val hits = mutableListOf<String>()
+                                                for (cand in candidates) {
+                                                    val res = EngProxyApi.checkHealth(cand)
+                                                    if (res.ok) hits.add(cand)
+                                                }
+                                                if (hits.isNotEmpty()) {
+                                                    val joined = hits.joinToString(", ")
+                                                    onUpdateSettings(settings.copy(engProxyUrl = joined))
                                                 } else {
-                                                    proxyStatus = ProxyCheckResult(false, "Прокси на порту 4044 в Wi-Fi не найден")
+                                                    proxyStatus = ProxyCheckResult(
+                                                        false,
+                                                        "Прокси в Wi-Fi не найден (порты 4044/3030/3000/4000/8000)",
+                                                    )
                                                 }
                                                 proxyChecking = false
                                             }
@@ -387,7 +429,10 @@ fun SettingsScreen(
 
             // 3. Whisper on-device models
             2 -> {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 116.dp + navBottomPad),
+                ) {
                     item {
                         Text(
                             if (WhisperNative.isLoaded) {
@@ -416,18 +461,19 @@ fun SettingsScreen(
                                 }
                             }
                         }
-                        val shownMsg = dlState.statusText ?: localWhisperMsg
+                        val shownMsg = localWhisperMsg ?: dlState.statusText
+                        val shownIsErr = if (localWhisperMsg != null) false else dlState.isError
                         if (shownMsg != null) {
                             Spacer(Modifier.height(6.dp))
                             Text(
                                 shownMsg,
-                                color = if (dlState.isError) pal.badRed else pal.success,
+                                color = if (shownIsErr) pal.badRed else pal.success,
                                 fontSize = 12.sp,
                             )
                         }
                     }
 
-                    items(WhisperModelManager.MODELS, key = { "${it.id}_${dlState.version}" }) { spec ->
+                    items(WhisperModelManager.MODELS, key = { it.id }) { spec ->
                         val downloaded = (spec.id in dlState.downloadedIds) || WhisperModelManager.isDownloaded(context, spec)
                         val isActive = downloaded && activeModelId == spec.id
                         val isDownloading = dlState.downloadingId == spec.id
@@ -445,7 +491,13 @@ fun SettingsScreen(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text(spec.name, color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(
+                                    spec.name,
+                                    color = pal.text,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
                                 Text(
                                     if (isActive) "Активна" else "${spec.sizeMb} МБ",
                                     color = if (isActive) pal.success else pal.muted,
@@ -510,7 +562,10 @@ fun SettingsScreen(
 
             // 4. Wi-Fi LAN Sync
             3 -> {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 116.dp + navBottomPad),
+                ) {
                     item {
                         Column(
                             Modifier
@@ -533,7 +588,7 @@ fun SettingsScreen(
                                         peers = LanSyncManager.discoverPeers()
                                         scanning = false
                                         if (peers.isEmpty()) {
-                                            syncNotice = "ПК в локальной сети не найден"
+                                            syncNotice = true to "ПК в локальной сети не найден"
                                         }
                                     }
                                 },
@@ -543,8 +598,8 @@ fun SettingsScreen(
                             ) {
                                 Text(if (scanning) "Поиск..." else "Найти ПК в Wi-Fi сети", color = pal.accentFg)
                             }
-                            syncNotice?.let { notice ->
-                                Text(notice, color = pal.success, fontSize = 12.sp)
+                            syncNotice?.let { (isErr, notice) ->
+                                Text(notice, color = if (isErr) pal.badRed else pal.success, fontSize = 12.sp)
                             }
                             peers.forEach { p ->
                                 Row(
@@ -556,8 +611,14 @@ fun SettingsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Column {
-                                        Text(p.deviceName, color = pal.text, fontWeight = FontWeight.Medium)
+                                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Text(
+                                            p.deviceName,
+                                            color = pal.text,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        )
                                         Text("${p.ip}:${p.port}", color = pal.muted, fontSize = 12.sp)
                                     }
                                     Button(
@@ -570,10 +631,10 @@ fun SettingsScreen(
                                                 )
                                                 res.onSuccess { merged ->
                                                     val msg = "Синхронизировано с ${p.deviceName}"
-                                                    syncNotice = msg
+                                                    syncNotice = false to msg
                                                     onSynced(merged, msg)
                                                 }.onFailure { err ->
-                                                    syncNotice = "Ошибка: ${err.message}"
+                                                    syncNotice = true to "Ошибка: ${err.message}"
                                                 }
                                             }
                                         },
@@ -597,10 +658,10 @@ fun SettingsScreen(
                                             val res = LanSyncManager.syncWithPeer(context, manualUrl, syncState)
                                             res.onSuccess { merged ->
                                                 val msg = "Синхронизация завершена"
-                                                syncNotice = msg
+                                                syncNotice = false to msg
                                                 onSynced(merged, msg)
                                             }.onFailure { err ->
-                                                syncNotice = "Ошибка: ${err.message}"
+                                                syncNotice = true to "Ошибка: ${err.message}"
                                             }
                                         }
                                     }
@@ -612,8 +673,6 @@ fun SettingsScreen(
 
                     // AniList & Shikimori Integrations
                     item {
-                        var alStatus by remember { mutableStateOf<String?>(null) }
-                        var shStatus by remember { mutableStateOf<String?>(null) }
                         Column(
                             Modifier
                                 .fillMaxWidth()
@@ -644,7 +703,7 @@ fun SettingsScreen(
                                     },
                                     shape = shape,
                                 ) { Text("Проверить AniList", color = pal.text, fontSize = 12.sp) }
-                                alStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                                alStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp, modifier = Modifier.weight(1f)) }
                             }
                             HorizontalDivider(color = pal.border)
                             OutlinedTextField(
@@ -667,7 +726,7 @@ fun SettingsScreen(
                                     },
                                     shape = shape,
                                 ) { Text("Проверить Shikimori", color = pal.text, fontSize = 12.sp) }
-                                shStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp) }
+                                shStatus?.let { Text(it, color = pal.muted, fontSize = 12.sp, modifier = Modifier.weight(1f)) }
                             }
                         }
                     }

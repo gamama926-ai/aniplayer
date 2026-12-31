@@ -394,6 +394,95 @@ pub async fn unified_search(query: &str) -> Vec<CatalogCard> {
     merged
 }
 
+fn extract_season_number(title_ru: Option<&str>, title_en: Option<&str>) -> u32 {
+    for raw in [title_ru, title_en].into_iter().flatten() {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let lower = s.to_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for w in tokens.windows(2) {
+            if matches!(w[0], "season" | "сезон" | "part" | "часть") {
+                if let Ok(n) = w[1].parse::<u32>() {
+                    if (1..=20).contains(&n) {
+                        return n;
+                    }
+                }
+            }
+            if matches!(w[1], "season" | "сезон" | "part" | "часть") {
+                let digits: String = w[0].chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    if (1..=20).contains(&n) {
+                        return n;
+                    }
+                }
+            }
+        }
+        for &tok in &tokens {
+            if let Some(rest) = tok.strip_prefix('s') {
+                if let Ok(n) = rest.parse::<u32>() {
+                    if (2..=20).contains(&n) {
+                        return n;
+                    }
+                }
+            }
+        }
+        let raw_tokens: Vec<&str> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for &rt in &raw_tokens {
+            match rt {
+                "II" => return 2,
+                "III" => return 3,
+                "IV" => return 4,
+                "V" => return 5,
+                "VI" => return 6,
+                _ => {}
+            }
+        }
+        if let Some(&last) = tokens.last() {
+            if let Ok(n) = last.parse::<u32>() {
+                if (2..=9).contains(&n) {
+                    return n;
+                }
+            }
+        }
+    }
+    1
+}
+
+fn is_strict_anilibria_match(
+    target_ru: Option<&str>,
+    target_en: Option<&str>,
+    target_year: Option<u32>,
+    cand_ru: Option<&str>,
+    cand_en: Option<&str>,
+    cand_year: Option<u32>,
+) -> bool {
+    if let (Some(y1), Some(y2)) = (target_year, cand_year) {
+        if y1.abs_diff(y2) > 1 {
+            return false;
+        }
+    }
+    if extract_season_number(target_ru, target_en) != extract_season_number(cand_ru, cand_en) {
+        return false;
+    }
+    let s1 = match (target_en, cand_en) {
+        (Some(a), Some(b)) => title_similarity(a, b),
+        _ => 0.0,
+    };
+    let s2 = match (target_ru, cand_ru) {
+        (Some(a), Some(b)) => title_similarity(a, b),
+        _ => 0.0,
+    };
+    s1.max(s2) >= 0.85
+}
+
 pub async fn resolve_anime(card: CatalogCard) -> ResolvedAnime {
     let card_al_id = card.aniliberty_id;
     let card_anilist_id = card.anilist_id;
@@ -546,15 +635,14 @@ pub async fn resolve_anime(card: CatalogCard) -> ResolvedAnime {
             }
             let matched = cands.iter().find(|c| mal_id.is_some() && c.mal_id == mal_id).or_else(|| {
                 cands.iter().find(|c| {
-                    let s1 = match (&title_en, &c.title_en) {
-                        (Some(a), Some(b)) => title_similarity(a, b),
-                        _ => 0.0,
-                    };
-                    let s2 = match (&title_ru, &c.title_ru) {
-                        (Some(a), Some(b)) => title_similarity(a, b),
-                        _ => 0.0,
-                    };
-                    s1.max(s2) >= 0.85
+                    is_strict_anilibria_match(
+                        title_ru.as_deref(),
+                        title_en.as_deref(),
+                        year,
+                        c.title_ru.as_deref(),
+                        c.title_en.as_deref(),
+                        c.year,
+                    )
                 })
             });
             if let Some(m) = matched {
@@ -891,6 +979,37 @@ mod tests {
             anime_type: Some(kind.to_string()),
             episode_count: Some(eps),
         }
+    }
+
+    #[test]
+    fn strict_anilibria_match_rejects_wrong_season_or_year() {
+        // Spice and Wolf (2008) must NOT match Spice and Wolf II (2009)
+        assert!(!is_strict_anilibria_match(
+            Some("Волчица и пряности"),
+            Some("Spice and Wolf"),
+            Some(2008),
+            Some("Волчица и пряности (2 сезон)"),
+            Some("Spice and Wolf II"),
+            Some(2009),
+        ));
+        // Spice and Wolf (2008) must NOT match 2024 remake
+        assert!(!is_strict_anilibria_match(
+            Some("Волчица и пряности"),
+            Some("Spice and Wolf"),
+            Some(2008),
+            Some("Волчица и пряности"),
+            Some("Spice and Wolf"),
+            Some(2024),
+        ));
+        // Exact match with ±1 year tolerance succeeds
+        assert!(is_strict_anilibria_match(
+            Some("Волчица и пряности"),
+            Some("Spice and Wolf"),
+            Some(2008),
+            Some("Волчица и пряности"),
+            Some("Spice and Wolf"),
+            Some(2008),
+        ));
     }
 
     #[test]
