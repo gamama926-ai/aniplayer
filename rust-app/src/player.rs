@@ -101,6 +101,18 @@ impl GstApi {
                 .or_else(|_| Library::new("gobject-2.0-0.dll"))
                 .map_err(|e| format!("Failed to load libgobject-2.0: {e}"))?;
 
+            // On Linux desktops (especially Pascal/NVIDIA & Vulkan video drivers), hardware decoders
+            // (vulkanh264dec / nvh264dec / vah264dec) often corrupt HLS streams & Hi10P anime with
+            // macroblocking / green-pink "loose cable TV" glitches when downloading frames into appsink.
+            // Use rock-solid multi-threaded libav (avdec_h264 / avdec_h265) unless the user overrides it.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+                std::env::set_var(
+                    "GST_PLUGIN_FEATURE_RANK",
+                    "vulkanh264dec:NONE,vulkanh265dec:NONE,nvh264dec:NONE,nvh265dec:NONE,vah264dec:NONE,vah265dec:NONE",
+                );
+            }
+
             let gst_init: FnGstInit = *gst_lib
                 .get(b"gst_init\0")
                 .map_err(|e| format!("missing gst_init: {e}"))?;
@@ -813,11 +825,13 @@ fn player_thread(
                                         f.width = w_us;
                                         f.height = h_us;
                                         f.rgba.resize(expected, 0);
-                                        if buf_size == expected {
+                                        let row_bytes = w_us * 4;
+                                        if buf_size == expected || (buf_size % row_bytes == 0 && buf_size >= expected) {
+                                            // Tightly packed rows (or height-aligned buffer like 1080 -> 1088):
+                                            // never divide buf_size by h_us or every scanline shears diagonally!
                                             f.rgba.copy_from_slice(&scratch[..expected]);
                                         } else {
-                                            // Handle row stride padding if any
-                                            let row_bytes = w_us * 4;
+                                            // Handle true per-row stride padding
                                             let stride = buf_size / h_us;
                                             for y in 0..h_us {
                                                 let src_off = y * stride;
